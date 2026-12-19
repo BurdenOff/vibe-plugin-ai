@@ -966,11 +966,18 @@ export const createPlugin: VibePluginFactory = (
 
     onCliSetup(program: Command, hostServices?: HostServices) {
       registerStatusContributors(hostServices);
-      const aiCmd = program
-        .command("ai")
-        .description(
-          "AI orchestration — tools, prompts, contexts, sessions, dispatch",
-        );
+      // Several plugins share the `vibe ai` command group (for example the
+      // AI usage plugin). Commander throws on a duplicate command name and
+      // the agent only logs that, so reuse the group when another plugin
+      // already created it, and only set the description when we create it.
+      const existingAiCmd = program.commands.find((c) => c.name() === "ai");
+      const aiCmd =
+        existingAiCmd ??
+        program
+          .command("ai")
+          .description(
+            "AI orchestration — tools, prompts, contexts, sessions, dispatch",
+          );
 
       // ── vibe ai list ────────────────────────────────────────────────
       aiCmd
