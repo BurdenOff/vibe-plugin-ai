@@ -50,6 +50,33 @@ function filesBaseDir(): string {
   return join(getDataDir(), "ai-files");
 }
 
+function sanitizeDisplayFilename(rawName: string): string {
+  if (rawName.includes("\0")) {
+    throw new Error(`Unsafe filename: ${rawName}`);
+  }
+  const base = rawName
+    .trim()
+    .replace(/^.*[\\/]/, "")
+    .trim();
+  if (!base || base === "." || base === ".." || base.length > 255) {
+    throw new Error(`Unsafe filename: ${rawName}`);
+  }
+  return base;
+}
+
+function safeStorageBasename(displayFilename: string): string {
+  try {
+    return safeBasename(displayFilename);
+  } catch {
+    const ascii = displayFilename
+      .replace(/[^A-Za-z0-9._-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 120);
+    const candidate = ascii && ascii !== "." && ascii !== ".." ? ascii : "file";
+    return safeBasename(candidate);
+  }
+}
+
 function resolveSessionDir(sessionId: string): string {
   const safeId = safeBasename(sessionId);
   if (safeId !== sessionId) {
@@ -131,10 +158,11 @@ export function createFileRoutes(deps: FileRouteDeps) {
             let filePath: string;
             try {
               const rawName = f.name || `file-${crypto.randomUUID()}`;
-              filename = safeBasename(rawName);
+              filename = sanitizeDisplayFilename(rawName);
+              const storageName = safeStorageBasename(filename);
               filePath = safeJoinWithin(
                 sessionDir,
-                `${crypto.randomUUID()}-${filename}`,
+                `${crypto.randomUUID()}-${storageName}`,
               );
             } catch (err) {
               set.status = 400;

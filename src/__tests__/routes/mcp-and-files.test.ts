@@ -172,6 +172,47 @@ describe("File route traversal protection and upload caps", () => {
     expect(entries[0]).toEndWith("-escaped.txt");
   });
 
+  it("preserves ordinary filenames with spaces, parentheses, and Unicode while keeping storage paths safe", async () => {
+    const dataDir = makeTempDataDir("vibe-ai-files-unicode-");
+    const storage = createMockStorage();
+    const sessionDb = new SessionDatabase(storage);
+    const fileDb = new FileDatabase(storage);
+    const session = await sessionDb.create({
+      name: "ordinary-session",
+      agentType: "claude",
+    });
+    const app = createFileRoutes({ sessionDb, fileDb });
+
+    const names = ["quarterly report.pdf", "résumé.pdf", "screenshot (1).png"];
+    const form = new FormData();
+    for (const name of names) {
+      form.append(
+        "files",
+        new File(["ok"], name, { type: "application/octet-stream" }),
+      );
+    }
+
+    const res = await app.handle(
+      new Request(`http://localhost/sessions/${session.id}/files`, {
+        method: "POST",
+        body: form,
+      }),
+    );
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as {
+      uploaded: Array<{ filename: string; path?: string }>;
+    };
+    expect(body.uploaded.map((u) => u.filename)).toEqual(names);
+    expect(body.uploaded.every((u) => u.path === undefined)).toBe(true);
+
+    const sessionDir = join(dataDir, "ai-files", session.id);
+    const entries = readdirSync(sessionDir);
+    expect(entries).toHaveLength(3);
+    for (const entry of entries) {
+      expect(entry).toMatch(/^[A-Za-z0-9._-]+$/);
+    }
+  });
+
   it("rejects unsafe filenames with 400 and leaves no files on disk", async () => {
     const dataDir = makeTempDataDir("vibe-ai-files-badname-");
     const storage = createMockStorage();
@@ -187,7 +228,7 @@ describe("File route traversal protection and upload caps", () => {
       "..",
       ".",
       "bad\0name.txt",
-      `${"a".repeat(129)}.txt`,
+      `${"a".repeat(256)}.txt`,
     ]) {
       const form = new FormData();
       form.append("files", new File(["nope"], badName, { type: "text/plain" }));
