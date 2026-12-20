@@ -57,8 +57,8 @@ vibe ai init copilot          # Create copilot-instructions.md
 
 - Website: <https://vibecontrols.com>
 - Documentation: <https://docs.vibecontrols.com>
-- Plugin SDK: <https://github.com/algoshred/vibecontrols-plugin-sdk>
-- All plugins: <https://github.com/algoshred?q=vibe-plugin-&type=all>
+- Plugin SDK: <https://github.com/BurdenOff/vibecontrols-plugin-sdk>
+- All plugins: <https://github.com/BurdenOff?q=vibe-plugin-&type=all>
 
 ## License
 
