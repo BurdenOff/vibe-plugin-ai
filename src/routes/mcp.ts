@@ -17,12 +17,12 @@ export interface McpRouteDeps {
   sessionDb: SessionDatabase;
 }
 
-interface McpServerConfig {
+interface PublicMcpServerConfig {
   id: string;
   name: string;
   command?: string;
   args?: string[];
-  env?: Record<string, string>;
+  envKeys?: string[];
   url?: string;
   transport?: string;
 }
@@ -40,7 +40,15 @@ interface McpConfigFile {
   >;
 }
 
-function loadMcpConfig(): McpServerConfig[] {
+function extractEnvKeys(env: unknown): string[] | undefined {
+  if (!env || typeof env !== "object" || Array.isArray(env)) {
+    return undefined;
+  }
+  const keys = Object.keys(env as Record<string, unknown>);
+  return keys.length > 0 ? keys : undefined;
+}
+
+function loadMcpConfig(): PublicMcpServerConfig[] {
   const configPaths = [
     join(getDataDir(), "mcp-config.json"),
     join(os.homedir(), ".config", "mcp", "config.json"),
@@ -52,17 +60,27 @@ function loadMcpConfig(): McpServerConfig[] {
       if (!text) continue;
 
       const config = JSON.parse(text) as McpConfigFile;
-      if (!config.mcpServers) continue;
+      if (!config.mcpServers || typeof config.mcpServers !== "object") continue;
 
-      return Object.entries(config.mcpServers).map(([name, server]) => ({
-        id: name,
-        name,
-        command: server.command,
-        args: server.args,
-        env: server.env,
-        url: server.url,
-        transport: server.transport,
-      }));
+      return Object.entries(config.mcpServers).flatMap(([name, server]) => {
+        if (!server || typeof server !== "object") return [];
+        const envKeys = extractEnvKeys(server.env);
+        return [
+          {
+            id: name,
+            name,
+            ...(server.command !== undefined
+              ? { command: server.command }
+              : {}),
+            ...(server.args !== undefined ? { args: server.args } : {}),
+            ...(envKeys ? { envKeys } : {}),
+            ...(server.url !== undefined ? { url: server.url } : {}),
+            ...(server.transport !== undefined
+              ? { transport: server.transport }
+              : {}),
+          },
+        ];
+      });
     } catch {
       continue;
     }
