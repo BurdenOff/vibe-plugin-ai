@@ -39,7 +39,7 @@
     "url": "https://github.com/tvvignesh"
   },
   "license": "MIT",
-  "description": "AI tool management and prompt templates plugin for VibeControls Agent \u2014 manage AI tools, prompt templates with variables (Bun runtime)",
+  "description": "AI tool management and prompt templates plugin for VibeControls Agent — manage AI tools, prompt templates with variables (Bun runtime)",
   "dependencies": {
     "@vibecontrols/plugin-sdk": "2026.601.1",
     "elysia": "^1.4.29"
