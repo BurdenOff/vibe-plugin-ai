@@ -41,11 +41,11 @@
   "license": "MIT",
   "description": "AI tool management and prompt templates plugin for VibeControls Agent — manage AI tools, prompt templates with variables (Bun runtime)",
   "dependencies": {
-    "@vibecontrols/plugin-sdk": "2026.601.1",
+    "@vibecontrols/plugin-sdk": "2026.1219.1",
     "elysia": "^1.4.29"
   },
   "devDependencies": {
-    "@burdenoff/toolchain": "2026.1107.14",
+    "@burdenoff/toolchain": "2026.1217.1",
     "@types/bun": "^1.4.4",
     "commander": "^15.0.0",
     "eslint": "^9.39.5",
