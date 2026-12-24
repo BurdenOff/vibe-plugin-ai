@@ -42,6 +42,78 @@ vibe ai init codex            # Create AGENTS.md for Codex
 vibe ai init copilot          # Create copilot-instructions.md
 ```
 
+## Sessions from the web app
+
+The plugin serves the AI workbench in the VibeControls web app through the
+agent. These parts are configured on the agent:
+
+### File attachments
+
+Files attached to a chat message are uploaded to the agent first
+(`POST /api/ai/sessions/:id/files/base64`, or multipart on
+`POST /api/ai/sessions/:id/files`) and stored under
+`<agent data dir>/ai-files/<session id>/`. The message then names them in
+`attachmentIds`; the plugin passes each one to the AI tool as a `file`
+context. Text files up to 256 KB are included in the prompt; every file also
+carries its path on disk, so CLI tools can open images and large files.
+A message that names an unknown file is refused, so a file is never dropped
+without notice.
+
+Limits (`GET /api/ai/files/limits`), changeable with environment variables:
+
+| Limit            | Default | Variable                        |
+| ---------------- | ------- | ------------------------------- |
+| Files per upload | 20      | `VIBE_AI_FILES_MAX_COUNT`       |
+| Bytes per file   | 25 MB   | `VIBE_AI_FILES_MAX_BYTES`       |
+| Bytes per upload | 50 MB   | `VIBE_AI_FILES_MAX_TOTAL_BYTES` |
+
+### MCP servers per session
+
+The agent's MCP servers are read from `<agent data dir>/mcp-config.json`
+(or `~/.config/mcp/config.json`), in the usual format:
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_TOKEN": "..." }
+    }
+  }
+}
+```
+
+`GET /api/ai/mcp/servers` lists them without `env` values.
+`POST /api/ai/sessions/:id/mcp/selection` with `{ "serverIds": [...] }` sets
+exactly which of them a session may use (an empty list allows none). Before
+each prompt the plugin hands the chosen servers to providers that declare
+`mcpSupport` (Claude Code in CLI mode); a session without a saved selection
+keeps the tool's own MCP configuration.
+
+### Prompt queue
+
+`POST /api/ai/dispatch/compose` prepares a prompt (template, variables,
+contexts); `POST /api/ai/queue/enqueue` queues it for a session, now or at
+`scheduledAt`. The queue runs on the agent, so the agent must be online at
+that time (items whose time passed while it was off run at the next start).
+`GET /api/ai/queue/:id` returns the response, model and token counts of a
+finished item, and `POST /api/ai/queue/:id/retry` runs a failed or cancelled
+item again.
+
+### Activity events
+
+Every prompt run through VibeControls (chat, dispatch and queue) reports
+`task.started` and then `task.completed` or `task.failed` to the workspace,
+where they appear under AI, Activity. Events carry the AI tool, session,
+model, duration and token counts, never prompt or response text. A run
+counts once toward the workspace's monthly "AI Tool Sessions" quota: the
+started event is metered, and the end is recorded with `finishAiToolEvent`,
+which the workspace accepts once per started event. When the workspace
+refuses an event (for example, quota reached) reporting pauses for ten
+minutes; prompts keep working. Set `VIBE_AI_ACTIVITY_EVENTS=off` on the
+agent to stop sending them.
+
 ## Requirements
 
 - VibeControls Agent >= 1.1.0

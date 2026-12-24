@@ -295,6 +295,28 @@ const AI_ENDPOINTS: EndpointDescriptor[] = [
     path: "/api/ai/queue/:id/cancel",
     description: "Cancel queue item",
   },
+  {
+    method: "POST",
+    path: "/api/ai/queue/:id/retry",
+    description: "Run a failed or cancelled queue item again",
+  },
+
+  // Attachments and MCP
+  {
+    method: "GET",
+    path: "/api/ai/files/limits",
+    description: "File attachment limits (count, per-file and total bytes)",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/sessions/:id/files/base64",
+    description: "Attach files to a session (JSON, base64 content)",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/sessions/:id/mcp/selection",
+    description: "Set exactly which MCP servers a session may use",
+  },
 
   // Stats
   {

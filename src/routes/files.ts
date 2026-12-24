@@ -93,12 +93,229 @@ function ensureSessionDir(sessionId: string): string {
   return dir;
 }
 
+/** One file as received by either upload route, before it is written. */
+interface IncomingFile {
+  name?: string;
+  type?: string;
+  /** Size the client declared; checked before any bytes are read. */
+  size?: number;
+  read: () => Promise<Uint8Array>;
+}
+
+/** Public shape of an uploaded attachment (no host path). */
+export interface UploadedFile {
+  id: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+}
+
+type StoreResult =
+  | { ok: true; uploaded: UploadedFile[] }
+  | { ok: false; status: number; error: string };
+
+/**
+ * Current upload limits. Exposed on GET /files/limits so clients can show
+ * them before the user picks a file.
+ */
+export function currentFileLimits(): {
+  maxFileBytes: number;
+  maxTotalBytes: number;
+  maxFiles: number;
+} {
+  return {
+    maxFileBytes: maxFileBytes(),
+    maxTotalBytes: maxTotalBytes(),
+    maxFiles: maxFileCount(),
+  };
+}
+
+/**
+ * Validate every file against the count and size limits, then write them.
+ * Nothing is written unless every file passes, so a rejected request never
+ * leaves partial uploads behind.
+ */
+async function storeSessionFiles(
+  sessionId: string,
+  files: IncomingFile[],
+  fileDb: FileDatabase,
+): Promise<StoreResult> {
+  if (files.length === 0) {
+    return { ok: false, status: 400, error: "No files provided" };
+  }
+
+  const countCap = maxFileCount();
+  if (files.length > countCap) {
+    return {
+      ok: false,
+      status: 413,
+      error: `Too many files; maximum is ${countCap} per request`,
+    };
+  }
+
+  let sessionDir: string;
+  try {
+    sessionDir = resolveSessionDir(sessionId);
+  } catch (err) {
+    return {
+      ok: false,
+      status: 400,
+      error: err instanceof Error ? err.message : "Invalid sessionId",
+    };
+  }
+
+  const singleCap = maxFileBytes();
+  const totalCap = maxTotalBytes();
+  const staged: Array<{
+    filename: string;
+    mimeType: string;
+    filePath: string;
+    bytes: Uint8Array;
+  }> = [];
+  let declaredTotal = 0;
+  let actualTotal = 0;
+
+  for (const f of files) {
+    let filename: string;
+    let filePath: string;
+    try {
+      const rawName = f.name || `file-${crypto.randomUUID()}`;
+      filename = sanitizeDisplayFilename(rawName);
+      const storageName = safeStorageBasename(filename);
+      filePath = safeJoinWithin(
+        sessionDir,
+        `${crypto.randomUUID()}-${storageName}`,
+      );
+    } catch (err) {
+      return {
+        ok: false,
+        status: 400,
+        error: err instanceof Error ? err.message : "Invalid filename",
+      };
+    }
+
+    if (typeof f.size === "number" && Number.isFinite(f.size)) {
+      if (f.size > singleCap) {
+        return {
+          ok: false,
+          status: 413,
+          error: `File "${filename}" exceeds the ${singleCap}-byte limit`,
+        };
+      }
+      declaredTotal += f.size;
+      if (declaredTotal > totalCap) {
+        return {
+          ok: false,
+          status: 413,
+          error: `Total upload size exceeds the ${totalCap}-byte limit`,
+        };
+      }
+    }
+
+    let bytes: Uint8Array;
+    try {
+      bytes = await f.read();
+    } catch (err) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          err instanceof Error
+            ? `Could not read "${filename}": ${err.message}`
+            : `Could not read "${filename}"`,
+      };
+    }
+    if (bytes.byteLength > singleCap) {
+      return {
+        ok: false,
+        status: 413,
+        error: `File "${filename}" exceeds the ${singleCap}-byte limit`,
+      };
+    }
+    actualTotal += bytes.byteLength;
+    if (actualTotal > totalCap) {
+      return {
+        ok: false,
+        status: 413,
+        error: `Total upload size exceeds the ${totalCap}-byte limit`,
+      };
+    }
+
+    staged.push({
+      filename,
+      mimeType: normalizeMimeType(f.type),
+      filePath,
+      bytes,
+    });
+  }
+
+  if (staged.length > 0) {
+    ensureSessionDir(sessionId);
+  }
+
+  const uploaded: UploadedFile[] = [];
+  for (const item of staged) {
+    await Bun.write(item.filePath, item.bytes);
+
+    const record = fileDb.add({
+      sessionId,
+      filename: item.filename,
+      mimeType: item.mimeType,
+      size: item.bytes.byteLength,
+      path: item.filePath,
+    });
+
+    uploaded.push({
+      id: record.id,
+      filename: record.filename,
+      mimeType: record.mimeType,
+      size: record.size,
+    });
+  }
+
+  return { ok: true, uploaded };
+}
+
+const MIME_TYPE_PATTERN =
+  /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/i;
+
+function normalizeMimeType(raw: string | undefined): string {
+  const value = (raw ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  return value && value.length <= 127 && MIME_TYPE_PATTERN.test(value)
+    ? value
+    : "application/octet-stream";
+}
+
+const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/**
+ * Decode standard base64, accepting an optional `data:<mime>;base64,` prefix
+ * (what `FileReader.readAsDataURL` produces in the browser).
+ */
+export function decodeBase64Payload(input: string): Uint8Array {
+  const comma = input.startsWith("data:") ? input.indexOf(",") : -1;
+  const raw = (comma >= 0 ? input.slice(comma + 1) : input).replace(/\s+/g, "");
+  if (raw.length % 4 !== 0 || !BASE64_PATTERN.test(raw)) {
+    throw new Error("content is not valid base64");
+  }
+  return Uint8Array.from(Buffer.from(raw, "base64"));
+}
+
+/** Upper bound for one base64 string, derived from the per-file limit. */
+function maxBase64Length(): number {
+  // 4 chars per 3 bytes, plus room for a data-URL prefix.
+  return Math.ceil(maxFileBytes() / 3) * 4 + 256;
+}
+
 export function createFileRoutes(deps: FileRouteDeps) {
   const { sessionDb, fileDb } = deps;
 
   return (
     new Elysia()
-      // ── POST /sessions/:id/files — Upload file(s) ────────────────────
+      // ── GET /files/limits — Upload limits for clients ────────────────
+      .get("/files/limits", () => currentFileLimits())
+
+      // ── POST /sessions/:id/files — Upload file(s), multipart ────────
       .post(
         "/sessions/:id/files",
         async ({ params, body, set }) => {
@@ -108,148 +325,82 @@ export function createFileRoutes(deps: FileRouteDeps) {
             return { error: "Session not found" };
           }
 
-          const files = Array.isArray(body.files) ? body.files : [body.files];
+          const raw = Array.isArray(body.files) ? body.files : [body.files];
+          const files: IncomingFile[] = raw
+            .filter((file): file is File => !!file && typeof file === "object")
+            .map((file) => ({
+              name: file.name,
+              type: file.type,
+              size: file.size,
+              read: async () => new Uint8Array(await file.arrayBuffer()),
+            }));
 
-          if (files.length === 0) {
-            set.status = 400;
-            return { error: "No files provided" };
+          const result = await storeSessionFiles(params.id, files, fileDb);
+          if (!result.ok) {
+            set.status = result.status;
+            return { error: result.error };
           }
-
-          const countCap = maxFileCount();
-          if (files.length > countCap) {
-            set.status = 413;
-            return {
-              error: `Too many files; maximum is ${countCap} per request`,
-            };
-          }
-
-          let sessionDir: string;
-          try {
-            sessionDir = resolveSessionDir(params.id);
-          } catch (err) {
-            set.status = 400;
-            return {
-              error: err instanceof Error ? err.message : "Invalid sessionId",
-            };
-          }
-
-          const singleCap = maxFileBytes();
-          const totalCap = maxTotalBytes();
-          const staged: Array<{
-            filename: string;
-            mimeType: string;
-            filePath: string;
-            buffer: ArrayBuffer;
-          }> = [];
-          let declaredTotal = 0;
-          let actualTotal = 0;
-
-          for (const file of files) {
-            if (!file || typeof file !== "object") continue;
-
-            const f = file as {
-              name?: string;
-              type?: string;
-              size?: number;
-              arrayBuffer?: () => Promise<ArrayBuffer>;
-            };
-
-            let filename: string;
-            let filePath: string;
-            try {
-              const rawName = f.name || `file-${crypto.randomUUID()}`;
-              filename = sanitizeDisplayFilename(rawName);
-              const storageName = safeStorageBasename(filename);
-              filePath = safeJoinWithin(
-                sessionDir,
-                `${crypto.randomUUID()}-${storageName}`,
-              );
-            } catch (err) {
-              set.status = 400;
-              return {
-                error: err instanceof Error ? err.message : "Invalid filename",
-              };
-            }
-
-            if (typeof f.size === "number" && Number.isFinite(f.size)) {
-              if (f.size > singleCap) {
-                set.status = 413;
-                return {
-                  error: `File "${filename}" exceeds the ${singleCap}-byte limit`,
-                };
-              }
-              declaredTotal += f.size;
-              if (declaredTotal > totalCap) {
-                set.status = 413;
-                return {
-                  error: `Total upload size exceeds the ${totalCap}-byte limit`,
-                };
-              }
-            }
-
-            if (!f.arrayBuffer) continue;
-
-            const buffer = await f.arrayBuffer();
-            if (buffer.byteLength > singleCap) {
-              set.status = 413;
-              return {
-                error: `File "${filename}" exceeds the ${singleCap}-byte limit`,
-              };
-            }
-            actualTotal += buffer.byteLength;
-            if (actualTotal > totalCap) {
-              set.status = 413;
-              return {
-                error: `Total upload size exceeds the ${totalCap}-byte limit`,
-              };
-            }
-
-            staged.push({
-              filename,
-              mimeType: f.type || "application/octet-stream",
-              filePath,
-              buffer,
-            });
-          }
-
-          if (staged.length > 0) {
-            ensureSessionDir(params.id);
-          }
-
-          const results: Array<{
-            id: string;
-            filename: string;
-            mimeType: string;
-            size: number;
-          }> = [];
-
-          for (const item of staged) {
-            await Bun.write(item.filePath, item.buffer);
-
-            const record = fileDb.add({
-              sessionId: params.id,
-              filename: item.filename,
-              mimeType: item.mimeType,
-              size: item.buffer.byteLength,
-              path: item.filePath,
-            });
-
-            results.push({
-              id: record.id,
-              filename: record.filename,
-              mimeType: record.mimeType,
-              size: record.size,
-            });
-          }
-
           set.status = 201;
-          return { uploaded: results };
+          return { uploaded: result.uploaded };
         },
         {
           params: t.Object({ id: t.String() }),
           type: "multipart/form-data",
           body: t.Object({
             files: t.Union([t.File(), t.Array(t.File())]),
+          }),
+        },
+      )
+
+      // ── POST /sessions/:id/files/base64 — Upload file(s), JSON ───────
+      // The web app reaches the agent through a JSON-only GraphQL proxy,
+      // so it cannot send multipart bodies. Same limits and path rules as
+      // the multipart route.
+      .post(
+        "/sessions/:id/files/base64",
+        async ({ params, body, set }) => {
+          const session = sessionDb.getById(params.id);
+          if (!session) {
+            set.status = 404;
+            return { error: "Session not found" };
+          }
+
+          const lengthCap = maxBase64Length();
+          for (const file of body.files) {
+            if (file.contentBase64.length > lengthCap) {
+              set.status = 413;
+              return {
+                error: `File "${file.name}" exceeds the ${maxFileBytes()}-byte limit`,
+              };
+            }
+          }
+
+          const files: IncomingFile[] = body.files.map((file) => ({
+            name: file.name,
+            type: file.mimeType,
+            size: file.size,
+            read: async () => decodeBase64Payload(file.contentBase64),
+          }));
+
+          const result = await storeSessionFiles(params.id, files, fileDb);
+          if (!result.ok) {
+            set.status = result.status;
+            return { error: result.error };
+          }
+          set.status = 201;
+          return { uploaded: result.uploaded };
+        },
+        {
+          params: t.Object({ id: t.String() }),
+          body: t.Object({
+            files: t.Array(
+              t.Object({
+                name: t.String({ minLength: 1, maxLength: 1024 }),
+                mimeType: t.Optional(t.String({ maxLength: 255 })),
+                size: t.Optional(t.Number({ minimum: 0 })),
+                contentBase64: t.String(),
+              }),
+            ),
           }),
         },
       )

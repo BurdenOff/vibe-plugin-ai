@@ -32,6 +32,7 @@ import { createFileRoutes } from "./routes/files.js";
 import { createModelRoutes } from "./routes/models.js";
 import { createCancelRoutes } from "./routes/cancel.js";
 import { createMcpRoutes } from "./routes/mcp.js";
+import { ActivityReporter } from "./services/activity-events.js";
 import { createSearchRoutes } from "./routes/search.js";
 import { createExportRoutes } from "./routes/export.js";
 import { createInstructionRoutes } from "./routes/instructions.js";
@@ -484,6 +485,9 @@ export const createPlugin: VibePluginFactory = (
   let instructionManifestDb: InstructionManifestDatabase | null = null;
   let queueProcessor: QueueProcessor | null = null;
   let hostServicesRef: HostServices | null = null;
+  // AI tool activity events (BOFF-25859). Reads the host lazily so it
+  // follows hostServicesRef through restarts.
+  const activity = new ActivityReporter(() => hostServicesRef);
 
   function requireDb<T extends object | null>(
     db: T,
@@ -824,6 +828,7 @@ export const createPlugin: VibePluginFactory = (
           getAIProvider,
           listAIProviders,
           hostServices: deps?.hostServices,
+          activity,
         }),
         createDispatchRoutes({
           dispatchDb: getDispatchDb(),
@@ -834,14 +839,17 @@ export const createPlugin: VibePluginFactory = (
           queueDb: getQueueDb(),
           getAIProvider,
           hostServices: deps?.hostServices,
+          activity,
         }),
         createPromptRoutes(getPromptDb()),
         createContextRoutes(getContextDb()),
         createStreamRoutes({
           sessionDb: getSessionDb(),
           logDb: getLogDb(),
+          fileDb: getFileDb(),
           getAIProvider,
           hostServices: deps?.hostServices,
+          activity,
         }),
         createFileRoutes({
           sessionDb: getSessionDb(),
@@ -865,7 +873,11 @@ export const createPlugin: VibePluginFactory = (
         createSearchRoutes({
           logDb: getLogDb(),
         }),
-        createQueueRoutes(getQueueDb()),
+        createQueueRoutes({
+          queueDb: getQueueDb(),
+          dispatchDb: getDispatchDb(),
+          sessionDb: getSessionDb(),
+        }),
         createStatsRoutes(getSessionDb(), getLogDb()),
         createApiDescriptorRoutes(),
         createInstructionRoutes({
@@ -894,6 +906,7 @@ export const createPlugin: VibePluginFactory = (
         sessionDb: getSessionDb(),
         logDb: getLogDb(),
         getAIProvider,
+        activity,
         logger: hostServices?.logger,
       });
       // Event-driven now — `start()` defaults to a 60s safety drain.

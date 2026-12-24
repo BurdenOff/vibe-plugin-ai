@@ -24,6 +24,14 @@ import {
   type PermissionAwareProvider,
   type RemoteGateHostServices,
 } from "./permission-guard.js";
+import {
+  applySessionMcpSelection,
+  mcpConfigForProvider,
+} from "../services/session-mcp.js";
+import {
+  trackActivity,
+  type ActivityReporter,
+} from "../services/activity-events.js";
 
 export interface DispatchRouteDeps {
   dispatchDb: DispatchedPromptDatabase;
@@ -34,6 +42,8 @@ export interface DispatchRouteDeps {
   queueDb: QueueDatabase;
   getAIProvider: (agentType: string) => unknown | undefined;
   hostServices?: RemoteGateHostServices | null;
+  /** Reports task.started / completed / failed to the workspace. */
+  activity?: ActivityReporter;
 }
 
 export function createDispatchRoutes(deps: DispatchRouteDeps) {
@@ -46,6 +56,7 @@ export function createDispatchRoutes(deps: DispatchRouteDeps) {
     queueDb,
     getAIProvider,
     hostServices,
+    activity,
   } = deps;
 
   /**
@@ -129,6 +140,17 @@ export function createDispatchRoutes(deps: DispatchRouteDeps) {
 
     logDb.append({ sessionId, type: "input", content });
 
+    const sessionConfig = session.config as Record<string, unknown> | undefined;
+    const mcpConfig = mcpConfigForProvider(provider, sessionConfig);
+    await applySessionMcpSelection(provider, sessionId, sessionConfig);
+    const finishActivity = trackActivity(activity, {
+      agentType: session.agentType,
+      sessionId,
+      sessionName: session.name,
+      origin: "dispatch",
+      model: sessionConfig?.["model"] as string | undefined,
+    });
+
     try {
       let response: unknown;
       try {
@@ -139,6 +161,7 @@ export function createDispatchRoutes(deps: DispatchRouteDeps) {
         if (msg.includes("not found") && provider.createSession) {
           await provider.createSession({
             ...session.config,
+            ...(mcpConfig ? { mcpConfig } : {}),
             name: session.name,
             agentType: session.agentType,
             providerConfig: {
@@ -168,9 +191,11 @@ export function createDispatchRoutes(deps: DispatchRouteDeps) {
 
       dispatchDb.update(dispatchId, { status: "completed", result: resp });
       sessionDb.update(sessionId, { status: "active" });
+      finishActivity({ response });
 
       return { success: true, response };
     } catch (err) {
+      finishActivity({ error: err });
       const errorMsg = err instanceof Error ? err.message : "Unknown error";
       logDb.append({ sessionId, type: "error", content: errorMsg });
       dispatchDb.update(dispatchId, { status: "failed" });

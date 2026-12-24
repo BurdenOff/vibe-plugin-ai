@@ -179,6 +179,33 @@ export class QueueDatabase {
     return true;
   }
 
+  /**
+   * Put a failed or cancelled item back in the queue with a fresh attempt
+   * budget. `scheduledAt` replaces the original time; `null` runs it as
+   * soon as the processor drains. Returns the updated item, or `null` when
+   * the item does not exist or is not failed / cancelled.
+   */
+  retry(id: string, scheduledAt: string | null = null): QueueItem | null {
+    const existing = this.store.get(id);
+    if (
+      !existing ||
+      (existing.status !== "failed" && existing.status !== "cancelled")
+    ) {
+      return null;
+    }
+    const rec: QueueItem = {
+      ...existing,
+      status: "pending",
+      attempts: 0,
+      lastError: null,
+      scheduledAt,
+      updatedAt: new Date().toISOString(),
+    };
+    this.store.put(rec);
+    this.emitter.emit("enqueued", rec);
+    return rec;
+  }
+
   async deleteBySessionDurable(sessionId: string): Promise<number> {
     return this.store.deleteWhereDurable((r) => r.sessionId === sessionId);
   }
