@@ -42,6 +42,17 @@ vibe ai init codex            # Create AGENTS.md for Codex
 vibe ai init copilot          # Create copilot-instructions.md
 ```
 
+### Run a harness in a terminal session
+
+```bash
+vibe ai run                              # list the harnesses this agent can start
+vibe ai run claude -s my-task            # start Claude Code in session "my-task" (or attach to it)
+vibe ai run codex -- --resume            # everything after -- goes to the harness
+vibe ai sdk claude -- --prompt "hello"   # one non-interactive prompt
+```
+
+`vibe ai run` and `vibe ai sdk` ask the agent, which has the AI providers and the session manager (`/api/ai/run/*`). They talk to the agent this CLI targets; pass `--agent-url http://localhost:<port>` for another local agent (`vibe list` shows the ports). Errors name the next step: an unknown harness lists the ones the agent can run, and a session already running another harness exits 2 with the `vibe session kill` command. Reach the started session with `vibe session attach <name>`.
+
 ## Sessions from the web app
 
 The plugin serves the AI workbench in the VibeControls web app through the
