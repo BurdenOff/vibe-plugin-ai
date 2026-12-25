@@ -33,20 +33,20 @@ cannot run, the first ready provider (Claude, Codex, Gemini, OpenCode,
 Copilot, OpenAI Compatible, then the rest) is marked `isDefault`;
 `configuredDefault` keeps the agent's own choice.
 
-| Provider          | CLI        | Project file                      | Install by hand                                     |
-| ----------------- | ---------- | --------------------------------- | --------------------------------------------------- |
-| Claude Code       | `claude`   | `CLAUDE.md`                       | `npm install -g @anthropic-ai/claude-code`          |
-| OpenAI Codex CLI  | `codex`    | `AGENTS.md`                       | `npm install -g @openai/codex`                      |
-| Google Gemini CLI | `gemini`   | `GEMINI.md`                       | `npm install -g @google/gemini-cli` (Node 20+)      |
-| OpenCode          | `opencode` | `AGENTS.md`, `opencode.json`      | `npm install -g opencode-ai`                        |
-| GitHub Copilot    | `copilot`  | `.github/copilot-instructions.md` | `npm install -g @github/copilot`                    |
-| Crush             | `crush`    | `CRUSH.md`                        | `npm install -g @charmland/crush`                   |
-| Goose             | `goose`    | `.goosehints`                     | GitHub release of block/goose                       |
-| Aider             | `aider`    | `.aider.conf.yml`                 | `pipx install aider-chat`                           |
-| Amp               | `amp`      | `AGENTS.md`                       | `curl -fsSL https://ampcode.com/install.sh \| bash` |
-| Pi                | `pi`       | `AGENTS.md`                       | `npm install -g @mariozechner/pi-coding-agent`      |
-| Plandex           | `plandex`  | -                                 | GitHub release of plandex-ai/plandex (no Windows)   |
-| OpenAI Compatible | (SDK only) | -                                 | set `OPENAI_COMPAT_API_KEY`                         |
+| Provider          | CLI        | Project file                      | Install by hand                                   |
+| ----------------- | ---------- | --------------------------------- | ------------------------------------------------- |
+| Claude Code       | `claude`   | `CLAUDE.md`                       | `npm install -g @anthropic-ai/claude-code`        |
+| OpenAI Codex CLI  | `codex`    | `AGENTS.md`                       | `npm install -g @openai/codex`                    |
+| Google Gemini CLI | `gemini`   | `GEMINI.md`                       | `npm install -g @google/gemini-cli` (Node 20+)    |
+| OpenCode          | `opencode` | `AGENTS.md`, `opencode.json`      | `npm install -g opencode-ai`                      |
+| GitHub Copilot    | `copilot`  | `.github/copilot-instructions.md` | `npm install -g @github/copilot` (Node 22+)       |
+| Crush             | `crush`    | `CRUSH.md`                        | `npm install -g @charmland/crush`                 |
+| Goose             | `goose`    | `.goosehints`                     | GitHub release of block/goose                     |
+| Aider             | `aider`    | `.aider.conf.yml`                 | `pipx install aider-chat` or `uv tool install`    |
+| Amp               | `amp`      | `AGENTS.md`                       | `bun add -g --trust @ampcode/cli`                 |
+| Pi                | `pi`       | `AGENTS.md`                       | `npm install -g @earendil-works/pi-coding-agent`  |
+| Plandex           | `plandex`  | -                                 | GitHub release of plandex-ai/plandex (no Windows) |
+| OpenAI Compatible | (SDK only) | -                                 | set `OPENAI_COMPAT_API_KEY`                       |
 
 ## CLI Commands
 

@@ -215,7 +215,7 @@ describe("vibe ai install", () => {
       routes(() => ({ status: 200, body: { satisfied: false } })),
     );
     await h.run("install", "amp");
-    expect(h.err.join("\n")).toContain("ampcode.com/install.sh");
+    expect(h.err.join("\n")).toContain("@ampcode/cli");
   });
 
   it("explains a missing plugin, an unknown name and a stopped agent", async () => {

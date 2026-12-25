@@ -61,7 +61,8 @@ export const AI_TOOL_CATALOG: readonly AiToolInfo[] = [
     packageName: "@vibecontrols/vibe-plugin-ai-gemini",
     detectCommand: "gemini",
     configFiles: ["GEMINI.md", ".gemini/settings.json"],
-    installHint: "npm install -g @google/gemini-cli",
+    installHint:
+      "npm install -g @google/gemini-cli (needs Node.js 20 or newer)",
   },
   {
     name: "opencode",
@@ -81,7 +82,7 @@ export const AI_TOOL_CATALOG: readonly AiToolInfo[] = [
     packageName: "@vibecontrols/vibe-plugin-ai-copilot",
     detectCommand: "copilot",
     configFiles: [".github/copilot-instructions.md"],
-    installHint: "npm install -g @github/copilot",
+    installHint: "npm install -g @github/copilot (needs Node.js 22 or newer)",
   },
   {
     name: "crush",
@@ -102,7 +103,7 @@ export const AI_TOOL_CATALOG: readonly AiToolInfo[] = [
     detectCommand: "goose",
     configFiles: [".goosehints"],
     installHint:
-      "curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash",
+      "download goose for your system from https://github.com/block/goose/releases/latest",
   },
   {
     name: "aider",
@@ -112,7 +113,8 @@ export const AI_TOOL_CATALOG: readonly AiToolInfo[] = [
     packageName: "@vibecontrols/vibe-plugin-ai-aider",
     detectCommand: "aider",
     configFiles: [".aider.conf.yml"],
-    installHint: "pipx install aider-chat (or: uv tool install aider-chat)",
+    installHint:
+      "pipx install aider-chat (or: uv tool install --python 3.12 aider-chat)",
   },
   {
     name: "amp",
@@ -122,17 +124,18 @@ export const AI_TOOL_CATALOG: readonly AiToolInfo[] = [
     packageName: "@vibecontrols/vibe-plugin-ai-amp",
     detectCommand: "amp",
     configFiles: ["AGENTS.md"],
-    installHint: "curl -fsSL https://ampcode.com/install.sh | bash",
+    installHint:
+      "bun add -g --trust @ampcode/cli (or: npm install -g @ampcode/cli)",
   },
   {
     name: "pi",
     aliases: ["pi-coding-agent"],
     displayName: "Pi",
-    description: "Minimal terminal coding agent (needs Node.js 20 or newer)",
+    description: "Minimal terminal coding agent (needs Node.js 22.19 or newer)",
     packageName: "@vibecontrols/vibe-plugin-ai-pi",
     detectCommand: "pi",
     configFiles: ["AGENTS.md"],
-    installHint: "npm install -g @mariozechner/pi-coding-agent",
+    installHint: "npm install -g @earendil-works/pi-coding-agent",
   },
   {
     name: "plandex",

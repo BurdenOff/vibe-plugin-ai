@@ -45,7 +45,9 @@ export interface ProviderStatusTrackerOptions {
 }
 
 const DEFAULT_TTL_MS = 30_000;
-const DEFAULT_TIMEOUT_MS = 8_000;
+// Some CLIs (aider loads its whole Python app) need several seconds for
+// `--version` on a busy machine; the provider plugins cache what they find.
+const DEFAULT_TIMEOUT_MS = 20_000;
 
 /**
  * Providers tried, in this order, when the agent's configured default
