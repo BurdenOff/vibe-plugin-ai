@@ -27,6 +27,7 @@ import {
   providerSessionConfig,
 } from "../services/session-mcp.js";
 import {
+  sessionAttentionFields,
   trackActivity,
   type ActivityReporter,
 } from "../services/activity-events.js";
@@ -170,6 +171,9 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
             origin: "stream",
             model: (session.config as Record<string, unknown> | undefined)
               ?.model as string | undefined,
+            ...sessionAttentionFields(
+              session.config as Record<string, unknown> | undefined,
+            ),
           });
 
           // Helper: ensure provider session exists

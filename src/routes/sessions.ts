@@ -38,6 +38,7 @@ import {
   withoutAgentOwnedConfig,
 } from "../services/session-mcp.js";
 import {
+  sessionAttentionFields,
   trackActivity,
   type ActivityReporter,
 } from "../services/activity-events.js";
@@ -838,6 +839,10 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
               modelOverride ||
               ((session.config as Record<string, unknown> | undefined)
                 ?.model as string | undefined),
+            ...sessionAttentionFields(
+              session.config as Record<string, unknown> | undefined,
+              effectivePermissionMode,
+            ),
           });
 
           try {

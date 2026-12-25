@@ -9,6 +9,7 @@ import {
   CREATE_AI_TOOL_EVENT_MUTATION,
   FINISH_AI_TOOL_EVENT_MUTATION,
   responseUsage,
+  sessionAttentionFields,
   trackActivity,
   type ActivityHostServices,
 } from "../../services/activity-events.js";
@@ -94,6 +95,44 @@ describe("buildEventInput", () => {
     expect(payload["outputTokens"]).toBeUndefined();
     expect((payload["error"] as string).length).toBe(300);
     expect(payload["error"]).not.toContain("\n");
+  });
+});
+
+describe("needs-you fields (BOFF-23749)", () => {
+  it("reads the permission mode and creator from the session config", () => {
+    expect(
+      sessionAttentionFields({
+        permissionMode: "plan",
+        createdByUserId: " user-1 ",
+      }),
+    ).toEqual({ permissionMode: "plan", sessionOwnerId: "user-1" });
+  });
+
+  it("lets the turn override win and ignores unknown or oversized values", () => {
+    expect(
+      sessionAttentionFields({ permissionMode: "plan" }, "acceptEdits"),
+    ).toEqual({ permissionMode: "acceptEdits" });
+    expect(
+      sessionAttentionFields({
+        permissionMode: "yolo",
+        createdByUserId: "x".repeat(256),
+      }),
+    ).toEqual({});
+    expect(sessionAttentionFields(undefined)).toEqual({});
+    expect(sessionAttentionFields({ createdByUserId: "  " })).toEqual({});
+  });
+
+  it("puts them in the payload", () => {
+    const input = buildEventInput("agent-1", {
+      ...base,
+      eventType: "task.completed",
+      permissionMode: "plan",
+      sessionOwnerId: "user-1",
+    });
+    expect(input["payload"]).toMatchObject({
+      permissionMode: "plan",
+      sessionOwnerId: "user-1",
+    });
   });
 });
 
@@ -357,7 +396,11 @@ describe("send route reports activity", () => {
     const storage = createMockStorage();
     const sessionDb = new SessionDatabase(storage);
     const logDb = new LogDatabase(storage);
-    const session = await sessionDb.create({ name: "n", agentType: "claude" });
+    const session = await sessionDb.create({
+      name: "n",
+      agentType: "claude",
+      config: { createdByUserId: "user-1" },
+    });
     const { host, sent } = makeHost();
     const reporter = new ActivityReporter(() => host, { env: {} });
     let fail = false;
@@ -396,5 +439,12 @@ describe("send route reports activity", () => {
       "task.failed",
     ]);
     expect(JSON.stringify(sent)).not.toContain("secret prompt text");
+    // BOFF-23749: the creator travels with every event so the workspace can alert them.
+    for (const s of sent) {
+      const payload = (s.variables!["input"] as Record<string, unknown>)[
+        "payload"
+      ] as Record<string, unknown>;
+      expect(payload["sessionOwnerId"]).toBe("user-1");
+    }
   });
 });
