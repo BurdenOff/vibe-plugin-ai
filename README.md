@@ -146,6 +146,21 @@ that time (items whose time passed while it was off run at the next start).
 finished item, and `POST /api/ai/queue/:id/retry` runs a failed or cancelled
 item again.
 
+When a provider's usage limit is used up (Claude Code, Codex, Gemini and the
+OpenAI and Anthropic APIs; a provider can also throw `ProviderLimitError`),
+the queue waits instead of failing: the item goes back to pending for the
+reset time the provider stated plus one minute (or 15, 30, 60, 120 and then
+240 minutes when it stated none), the attempt is not counted, and the other
+queued prompts for that provider wait too while other providers keep
+running. Each provider's own limit wording is recognised (plus a stated
+HTTP 429); errors about the context window, prompt length, output tokens or
+turn limits still fail at once, and a reset such as `resets 3pm
+(Europe/Paris)` is read in the time zone it names. Each held item shows `waitingForLimit` in `GET /api/ai/queue`;
+`GET /api/ai/queue/limits` lists the paused providers and
+`POST /api/ai/queue/limits/:provider/resume` runs their items now (for
+example after a plan upgrade). After six limit waits an item fails with the
+last limit message.
+
 ### Activity events
 
 Every prompt run through VibeControls (chat, dispatch and queue) reports

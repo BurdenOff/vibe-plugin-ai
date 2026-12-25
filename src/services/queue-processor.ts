@@ -28,6 +28,13 @@ import {
   trackActivity,
   type ActivityReporter,
 } from "./activity-events.js";
+import {
+  detectProviderLimit,
+  MAX_LIMIT_WAITS,
+  ProviderPauses,
+  resumeTimeFor,
+  type ProviderLimit,
+} from "./provider-limits.js";
 
 const SAFETY_INTERVAL_MS = 60_000;
 
@@ -39,6 +46,11 @@ export interface QueueProcessorDeps {
   getAIProvider: (agentType: string) => unknown | undefined;
   /** Reports task.started / completed / failed to the workspace. */
   activity?: ActivityReporter;
+  /**
+   * Providers whose usage limit is used up (BOFF-23759). Share the same
+   * instance with the queue routes so they can show and end a pause.
+   */
+  pauses?: ProviderPauses;
   logger?: {
     info?: (
       source: string,
@@ -64,9 +76,15 @@ export class QueueProcessor {
   private pendingDrain = false;
   private unsubscribeEnqueue: (() => void) | null = null;
   private deps: QueueProcessorDeps;
+  private readonly pauses: ProviderPauses;
+  private readonly wakeTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
 
   constructor(deps: QueueProcessorDeps) {
     this.deps = deps;
+    this.pauses = deps.pauses ?? new ProviderPauses();
   }
 
   /**
@@ -110,7 +128,29 @@ export class QueueProcessor {
       this.intervalId = null;
       this.deps.logger?.info?.("queue-processor", "Stopped");
     }
+    for (const timer of this.wakeTimers.values()) clearTimeout(timer);
+    this.wakeTimers.clear();
   }
+
+  /** Drain again just after a provider's pause ends. */
+  private wakeAt(provider: string, until: Date): void {
+    const existing = this.wakeTimers.get(provider);
+    if (existing) clearTimeout(existing);
+    const delay = Math.max(0, until.getTime() - Date.now()) + 50;
+    const timer = setTimeout(() => {
+      this.wakeTimers.delete(provider);
+      this.scheduleDrain();
+    }, delay);
+    // A pause must never keep the agent process alive on its own.
+    if (typeof timer === "object" && "unref" in timer) timer.unref();
+    this.wakeTimers.set(provider, timer);
+  }
+
+  /** Whether an item's provider is paused, so it must stay queued. */
+  private isPaused = (item: { sessionId: string }): boolean => {
+    const agentType = this.deps.sessionDb.getById(item.sessionId)?.agentType;
+    return agentType !== undefined && this.pauses.get(agentType) !== null;
+  };
 
   /**
    * Coalesce drain requests. If a drain is already running, mark a
@@ -146,7 +186,7 @@ export class QueueProcessor {
 
   private async processQueue(): Promise<void> {
     try {
-      const items = this.deps.queueDb.getReady(5);
+      const items = this.deps.queueDb.getReady(5, this.isPaused);
       if (items.length === 0) return;
 
       this.deps.logger?.debug?.(
@@ -155,6 +195,8 @@ export class QueueProcessor {
       );
 
       for (const item of items) {
+        // An earlier item in this batch may have just hit the limit.
+        if (this.isPaused(item)) continue;
         await this.processItem(item.id);
       }
     } catch (err) {
@@ -286,6 +328,11 @@ export class QueueProcessor {
       );
     } catch (err) {
       finishActivity({ error: err });
+      const limit = detectProviderLimit(err, session.agentType);
+      if (limit) {
+        this.parkForLimit(queueItemId, session, dispatch.id, limit);
+        return;
+      }
       const errorMsg =
         err instanceof Error ? err.message : "Unknown dispatch error";
 
@@ -304,5 +351,57 @@ export class QueueProcessor {
         `Failed: ${dispatch.id} — ${errorMsg}`,
       );
     }
+  }
+
+  /**
+   * The provider's usage limit stopped this prompt: keep the item queued
+   * for the reset instead of failing it, and hold the provider's other
+   * queued items too, so the rest of the night's work waits rather than
+   * burning its attempts on the same limit.
+   */
+  private parkForLimit(
+    queueItemId: string,
+    session: { id: string; agentType: string },
+    dispatchId: string,
+    limit: ProviderLimit,
+  ): void {
+    const item = this.deps.queueDb.getById(queueItemId);
+    const waits = (item?.limitWait?.waits ?? 0) + 1;
+    const provider = session.agentType;
+
+    if (waits > MAX_LIMIT_WAITS) {
+      const reason = `Stopped after waiting for the ${provider} usage limit ${MAX_LIMIT_WAITS} times. Last message: ${limit.message}`;
+      this.deps.queueDb.failNow(queueItemId, reason);
+      this.deps.dispatchDb.update(dispatchId, { status: "failed" });
+      this.deps.sessionDb.update(session.id, { status: "active" });
+      this.deps.logDb.append({
+        sessionId: session.id,
+        type: "error",
+        content: reason,
+      });
+      this.deps.logger?.error?.("queue-processor", reason, { queueItemId });
+      return;
+    }
+
+    const until = resumeTimeFor(limit, waits);
+    const pause = this.pauses.pause(provider, until, limit.message);
+    this.deps.queueDb.parkForLimit(queueItemId, {
+      provider,
+      until: pause.until,
+      message: limit.message,
+    });
+    this.deps.dispatchDb.update(dispatchId, { status: "queued" });
+    this.deps.sessionDb.update(session.id, { status: "active" });
+    const note = `Paused: the ${provider} usage limit is used up. This prompt and the other queued ${provider} prompts run again at ${pause.until}.`;
+    this.deps.logDb.append({
+      sessionId: session.id,
+      type: "event",
+      content: note,
+    });
+    this.deps.logger?.info?.("queue-processor", note, {
+      queueItemId,
+      resetStated: limit.resetAt !== null,
+    });
+    this.wakeAt(provider, new Date(pause.until));
   }
 }
