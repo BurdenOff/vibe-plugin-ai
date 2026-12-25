@@ -216,6 +216,12 @@ const AI_ENDPOINTS: EndpointDescriptor[] = [
         required: false,
         description: "Session configuration",
       },
+      lane: {
+        type: "object",
+        required: false,
+        description:
+          "Start in a new lane: { repoPath, baseRef?, branch? } creates a branch and worktree for this session",
+      },
     },
   },
   {
@@ -258,6 +264,91 @@ const AI_ENDPOINTS: EndpointDescriptor[] = [
     method: "DELETE",
     path: "/api/ai/sessions/:id",
     description: "Terminate a session",
+  },
+
+  // Lanes (one Git worktree per AI session, BOFF-23750)
+  {
+    method: "GET",
+    path: "/api/ai/lanes/repo",
+    description:
+      "Check whether a folder is a Git repository and list the branches a lane can start from",
+    parameters: {
+      path: {
+        type: "string",
+        required: true,
+        description: "Absolute folder path on the agent",
+      },
+    },
+  },
+  {
+    method: "GET",
+    path: "/api/ai/lanes",
+    description:
+      "List open lanes with branch, changed files and ahead/behind counts",
+    parameters: {
+      vibeId: {
+        type: "string",
+        required: false,
+        description: "Filter by vibe",
+      },
+      sessionId: {
+        type: "string",
+        required: false,
+        description: "Filter by AI session",
+      },
+      includeFinished: {
+        type: "string",
+        required: false,
+        description: "Set to 1 to include finished lanes",
+      },
+    },
+  },
+  {
+    method: "GET",
+    path: "/api/ai/lanes/:id",
+    description: "Get one lane with its live Git state",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/lanes",
+    description: "Create a lane (branch + worktree) without starting a session",
+    body: {
+      repoPath: {
+        type: "string",
+        required: true,
+        description: "Folder inside the Git repository",
+      },
+      baseRef: {
+        type: "string",
+        required: false,
+        description: "Branch or commit to start from (default: current branch)",
+      },
+      branch: {
+        type: "string",
+        required: false,
+        description: "New branch name (default: lane/<name>-<id>)",
+      },
+      name: { type: "string", required: false, description: "Lane name" },
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/ai/lanes/:id/finish",
+    description:
+      "Remove the lane's worktree and keep its branch; refuses with a confirmation code while work would be lost",
+    body: {
+      confirm: {
+        type: "string",
+        required: false,
+        description: "Confirmation code from the LANE_HAS_UNSAVED_WORK refusal",
+      },
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/ai/lanes/recover",
+    description:
+      "Find lanes whose folder is gone and worktrees left without a record",
   },
 
   // Dispatch

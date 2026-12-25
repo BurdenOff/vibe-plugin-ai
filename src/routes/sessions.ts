@@ -41,6 +41,12 @@ import {
   trackActivity,
   type ActivityReporter,
 } from "../services/activity-events.js";
+import {
+  protectLaneConfig,
+  type LaneRecord,
+  type LaneService,
+} from "../services/lanes.js";
+import { laneErrorResponse } from "./lanes.js";
 
 interface AIProviderSummary {
   pluginName: string;
@@ -100,6 +106,8 @@ export interface SessionRouteDeps {
   hostServices?: RemoteGateHostServices | null;
   /** Reports task.started / completed / failed to the workspace. */
   activity?: ActivityReporter;
+  /** Git worktree lanes (BOFF-23750); sessions may start in a new lane. */
+  lanes?: LaneService;
 }
 
 /**
@@ -200,6 +208,7 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
     listAIProvidersWithStatus,
     hostServices,
     activity,
+    lanes,
   } = deps;
 
   const providersWithStatus = async (query: {
@@ -382,12 +391,13 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
             contextPatch.createdByUserId = body.createdByUserId;
           // mcpConfig and additionalDirectories are agent-owned (see
           // AGENT_OWNED_SESSION_CONFIG_KEYS): a client value is dropped.
-          const config = {
+          // `lane` is agent-owned too: only a lane created below sets it.
+          const config = protectLaneConfig({
             ...withoutAgentOwnedConfig(
               body.config as Record<string, unknown> | undefined,
             ),
             ...contextPatch,
-          };
+          });
           const providerConfig =
             typeof config.providerConfig === "object" &&
             config.providerConfig !== null
@@ -448,6 +458,40 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
             }
           }
 
+          // Start in a new lane (BOFF-23750): a branch in its own worktree,
+          // so this session never shares a working copy with another one.
+          let lane: LaneRecord | null = null;
+          if (body.lane) {
+            if (!lanes) {
+              set.status = 501;
+              return {
+                error: "This agent's AI plugin cannot create lanes.",
+                code: "LANES_UNAVAILABLE",
+                nextStep:
+                  "Update the AI plugin on the agent: vibe plugin update @vibecontrols/vibe-plugin-ai",
+              };
+            }
+            try {
+              lane = await lanes.create({
+                repoPath: body.lane.repoPath,
+                baseRef: body.lane.baseRef,
+                branch: body.lane.branch,
+                name: body.name,
+                vibeId: body.vibeId ?? null,
+                createdByUserId: body.createdByUserId ?? null,
+              });
+            } catch (err) {
+              return laneErrorResponse(err, set);
+            }
+            config["workingDirectory"] = lane.worktreePath;
+            config["lane"] = {
+              id: lane.id,
+              branch: lane.branch,
+              baseRef: lane.baseRef,
+              repoRoot: lane.repoRoot,
+            };
+          }
+
           if (isProviderMode(requestedMode)) {
             provider.setMode?.(requestedMode);
           }
@@ -475,10 +519,15 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
               });
             }
             sessionDb.update(session.id, { status: "active" });
+            if (lane && lanes) await lanes.attachSession(lane.id, session.id);
             set.status = 201;
             return sessionDb.getById(session.id);
           } catch (err) {
             sessionDb.update(session.id, { status: "error" });
+            if (lane && lanes) {
+              // Nothing ran in the new lane yet; do not leave it behind.
+              await lanes.finish(lane.id).catch(() => undefined);
+            }
             set.status = 500;
             return {
               error:
@@ -500,6 +549,14 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
             contextLevel: t.Optional(t.String()),
             workspaceId: t.Optional(t.String()),
             createdByUserId: t.Optional(t.String()),
+            // Start the session in a new lane (BOFF-23750).
+            lane: t.Optional(
+              t.Object({
+                repoPath: t.String({ minLength: 1 }),
+                baseRef: t.Optional(t.String()),
+                branch: t.Optional(t.String()),
+              }),
+            ),
           }),
         },
       )
@@ -960,8 +1017,11 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
 
           // mcpConfig and additionalDirectories are agent-owned (see
           // AGENT_OWNED_SESSION_CONFIG_KEYS): a client value is dropped.
-          const incomingConfig = withoutAgentOwnedConfig(
-            body.config as Record<string, unknown> | undefined,
+          const incomingConfig = protectLaneConfig(
+            withoutAgentOwnedConfig(
+              body.config as Record<string, unknown> | undefined,
+            ),
+            session.config as Record<string, unknown> | undefined,
           );
           if (incomingConfig["permissionMode"] !== undefined) {
             const effectiveExecMode = resolveEffectiveExecMode(
