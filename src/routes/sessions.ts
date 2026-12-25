@@ -56,6 +56,13 @@ interface AIProviderSummary {
     Record<ProviderMode, PermissionMode[]>
   >;
   capabilities?: AIProviderCapabilities;
+  configuredDefault?: boolean;
+  installed?: boolean;
+  ready?: boolean;
+  version?: string;
+  statusMessage?: string;
+  nextStep?: string;
+  statusCheckedAt?: string;
 }
 
 interface ModeAwareProvider extends PermissionAwareProvider {
@@ -83,6 +90,13 @@ export interface SessionRouteDeps {
   queueDb?: QueueDatabase;
   getAIProvider: (agentType: string) => unknown | undefined;
   listAIProviders: () => AIProviderSummary[];
+  /**
+   * Same list with each provider's install/readiness state checked first
+   * (BOFF-33913). Falls back to `listAIProviders` when not wired.
+   */
+  listAIProvidersWithStatus?: (options?: {
+    force?: boolean;
+  }) => Promise<AIProviderSummary[]>;
   hostServices?: RemoteGateHostServices | null;
   /** Reports task.started / completed / failed to the workspace. */
   activity?: ActivityReporter;
@@ -183,9 +197,18 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
     fileDb,
     getAIProvider,
     listAIProviders,
+    listAIProvidersWithStatus,
     hostServices,
     activity,
   } = deps;
+
+  const providersWithStatus = async (query: {
+    refresh?: string;
+  }): Promise<AIProviderSummary[]> => {
+    if (!listAIProvidersWithStatus) return listAIProviders();
+    const force = query.refresh === "1" || query.refresh === "true";
+    return listAIProvidersWithStatus({ force });
+  };
 
   const resolveEffectiveExecMode = (
     provider: ModeAwareProvider,
@@ -243,14 +266,24 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
       )
 
       // ── GET /sessions/providers — List available AI providers ──────────
-      .get("/sessions/providers", () => {
-        return { providers: listAIProviders() };
-      })
+      // Each entry carries installed/ready/nextStep; `?refresh=1` re-checks
+      // instead of using the 30 s cache (BOFF-33913).
+      .get(
+        "/sessions/providers",
+        async ({ query }) => ({
+          providers: await providersWithStatus(query),
+        }),
+        { query: t.Object({ refresh: t.Optional(t.String()) }) },
+      )
 
       // ── GET /providers — Alias listing available AI providers ─────────
-      .get("/providers", () => {
-        return { providers: listAIProviders() };
-      })
+      .get(
+        "/providers",
+        async ({ query }) => ({
+          providers: await providersWithStatus(query),
+        }),
+        { query: t.Object({ refresh: t.Optional(t.String()) }) },
+      )
 
       // ── GET /capabilities — Provider capability + permission metadata ─
       .get("/capabilities", () => {

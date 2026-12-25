@@ -19,28 +19,55 @@ npm install -g @vibecontrols/vibe-plugin-ai
 - **Tool Detection** — Detect installed AI coding tools
 - **Tool Installation** — Install AI tools via CLI
 - **Config Management** — Initialize project configs for AI tools (CLAUDE.md, AGENTS.md, etc.)
-- **Multi-Tool Support** — Claude Code, OpenCode, Codex, Copilot, Cursor Agent
+- **Multi-Tool Support** — every installed AI provider plugin (Claude Code, Codex, Gemini, OpenCode, Copilot, Crush, Goose, Aider, Amp, Pi, Plandex, OpenAI Compatible)
 
 ## Supported Tools
 
-| Tool           | CLI Command  | Config Files                           |
-| -------------- | ------------ | -------------------------------------- |
-| Claude Code    | `claude`     | `CLAUDE.md`, `.claude/settings.json`   |
-| OpenCode       | `opencode`   | `OPENCODE.md`, `.opencode/config.json` |
-| Codex CLI      | `codex`      | `AGENTS.md`, `codex.json`              |
-| GitHub Copilot | `gh copilot` | `.github/copilot-instructions.md`      |
-| Cursor Agent   | `cursor`     | `.cursor/rules`, `.cursorrules`        |
+The tools come from the AI provider plugins installed in the agent. Each
+provider reports whether its CLI (or SDK) is installed, whether a session can
+start now, and the next step when it cannot. `GET /api/ai/providers` (and
+`/api/ai/sessions/providers`) return `installed`, `ready`, `version`,
+`statusMessage` and `nextStep` for every provider; answers are cached for
+30 seconds and `?refresh=1` checks again. When the agent's default provider
+cannot run, the first ready provider (Claude, Codex, Gemini, OpenCode,
+Copilot, OpenAI Compatible, then the rest) is marked `isDefault`;
+`configuredDefault` keeps the agent's own choice.
+
+| Provider          | CLI        | Project file                      | Install by hand                                                  |
+| ----------------- | ---------- | --------------------------------- | ---------------------------------------------------------------- |
+| Claude Code       | `claude`   | `CLAUDE.md`                       | `npm install -g @anthropic-ai/claude-code`                       |
+| OpenAI Codex CLI  | `codex`    | `AGENTS.md`                       | `npm install -g @openai/codex`                                   |
+| Google Gemini CLI | `gemini`   | `GEMINI.md`                       | `npm install -g @google/gemini-cli` (Node 20+)                   |
+| OpenCode          | `opencode` | `AGENTS.md`, `opencode.json`      | `npm install -g opencode-ai@1` (OpenCode 2 is not supported yet) |
+| GitHub Copilot    | `copilot`  | `.github/copilot-instructions.md` | `npm install -g @github/copilot` (Node 22+)                      |
+| Crush             | `crush`    | `CRUSH.md`                        | `npm install -g @charmland/crush`                                |
+| Goose             | `goose`    | `.goosehints`                     | GitHub release of block/goose                                    |
+| Aider             | `aider`    | `.aider.conf.yml`                 | `pipx install aider-chat` or `uv tool install`                   |
+| Amp               | `amp`      | `AGENTS.md`                       | `bun add -g --trust @ampcode/cli`                                |
+| Pi                | `pi`       | `AGENTS.md`                       | `npm install -g @earendil-works/pi-coding-agent`                 |
+| Plandex           | `plandex`  | -                                 | GitHub release of plandex-ai/plandex (no Windows)                |
+| OpenAI Compatible | (SDK only) | -                                 | set `OPENAI_COMPAT_API_KEY`                                      |
 
 ## CLI Commands
 
 ```bash
-vibe ai list                  # List all AI tools and their status
-vibe ai check                 # Quick check which tools are installed
-vibe ai install claude-code   # Install an AI tool
-vibe ai init claude-code      # Create starter config (CLAUDE.md)
+vibe ai list                  # Providers of this agent and tools you can add, with status
+vibe ai list --plain          # The same as plain text (no colour codes)
+vibe ai check                 # Which providers are ready; exits 1 when none is
+vibe ai install copilot       # Install a provider's CLI through its plugin
+vibe ai init claude           # Create starter config (CLAUDE.md)
 vibe ai init codex            # Create AGENTS.md for Codex
 vibe ai init copilot          # Create copilot-instructions.md
 ```
+
+`vibe ai install <provider>` runs the provider plugin's prerequisite
+install on the agent (the same step as Plugins > Prerequisites in the web
+app) and prints the plugin's reason and next step when it cannot finish.
+When the agent is not running, the commands say so and `vibe ai list` falls
+back to detecting the known CLIs on this machine. Like `vibe ai run`, these
+commands accept `--agent-url http://localhost:<port>` to reach another local
+agent, and act on the agent profile that `VIBECONTROLS_PROFILE` names
+(`default` when it is not set).
 
 ### Run a harness in a terminal session
 
