@@ -19,6 +19,10 @@ import { DispatchedPromptDatabase } from "./db/dispatched-prompts.js";
 import { QueueDatabase } from "./db/queue.js";
 import { FileDatabase } from "./db/files.js";
 import { InstructionManifestDatabase } from "./db/instruction-manifest.js";
+import { LaneDatabase } from "./db/lanes.js";
+import { getDataDir } from "./db/data-dir.js";
+import { LaneService } from "./services/lanes.js";
+import { createLaneRoutes } from "./routes/lanes.js";
 import { createPromptRoutes } from "./routes/prompts.js";
 import { createContextRoutes } from "./routes/contexts.js";
 import { createSessionRoutes } from "./routes/sessions.js";
@@ -449,6 +453,8 @@ export const createPlugin: VibePluginFactory = (
   let queueDb: QueueDatabase | null = null;
   let fileDb: FileDatabase | null = null;
   let instructionManifestDb: InstructionManifestDatabase | null = null;
+  let laneDb: LaneDatabase | null = null;
+  let laneService: LaneService | null = null;
   let queueProcessor: QueueProcessor | null = null;
   let hostServicesRef: HostServices | null = null;
   // AI tool activity events (BOFF-25859). Reads the host lazily so it
@@ -671,6 +677,7 @@ export const createPlugin: VibePluginFactory = (
         instructionManifestDb
       ) {
         await Promise.all([
+          laneDb?.hydrate(),
           promptDb.hydrate(),
           contextDb.hydrate(),
           sessionDb.hydrate(),
@@ -688,6 +695,21 @@ export const createPlugin: VibePluginFactory = (
         "log-ingester",
         logIngester,
       );
+
+      // Lanes (BOFF-23750): find lanes whose folder vanished and worktrees
+      // left without a record while the agent was down.
+      if (laneService) {
+        try {
+          const scan = await laneService.recover();
+          if (scan.missing.length > 0 || scan.recovered.length > 0) {
+            log.info(
+              `Lanes: ${scan.missing.length} missing, ${scan.recovered.length} recovered after restart`,
+            );
+          }
+        } catch (err) {
+          log.warn(`Lane recovery scan failed: ${String(err)}`);
+        }
+      }
 
       log.info("AI orchestration hub started — all databases hydrated");
     },
@@ -731,6 +753,11 @@ export const createPlugin: VibePluginFactory = (
         instructionManifestDb.close();
         instructionManifestDb = null;
       }
+      if (laneDb) {
+        laneDb.close();
+        laneDb = null;
+      }
+      laneService = null;
 
       hostServicesRef = null;
     },
@@ -787,6 +814,14 @@ export const createPlugin: VibePluginFactory = (
         storage,
         kvLogger,
       );
+      const lanesDb = new LaneDatabase(storage, kvLogger);
+      const lanes = new LaneService({
+        db: lanesDb,
+        dataDir: getDataDir(),
+        audit: () => hostServicesRef?.audit,
+      });
+      laneDb = lanesDb;
+      laneService = lanes;
 
       const app = new Elysia();
 
@@ -818,6 +853,12 @@ export const createPlugin: VibePluginFactory = (
           listAIProvidersWithStatus,
           hostServices: deps?.hostServices,
           activity,
+          lanes,
+        }),
+        createLaneRoutes({
+          laneDb: lanesDb,
+          lanes,
+          sessionDb: getSessionDb(),
         }),
         createDispatchRoutes({
           dispatchDb: getDispatchDb(),

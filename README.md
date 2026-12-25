@@ -159,6 +159,36 @@ refuses an event (for example, quota reached) reporting pauses for ten
 minutes; prompts keep working. Set `VIBE_AI_ACTIVITY_EVENTS=off` on the
 agent to stop sending them.
 
+### Lanes: one Git worktree per session
+
+Two AI sessions that share a folder overwrite each other's files. A lane
+gives a session its own branch and working copy, made with
+`git worktree add`, so several sessions can work in one repository at once.
+
+- `GET /api/ai/lanes/repo?path=<folder>` says whether the folder is in a Git
+  repository and lists the branches a lane can start from. Folders that are
+  not Git repositories do not offer lanes (`LANES_NOT_GIT`).
+- `POST /api/ai/sessions` with `lane: { repoPath, baseRef?, branch? }`
+  creates the branch (default `lane/<name>-<id>`) and its worktree, and
+  starts the session there. The lane's folder cannot be changed afterwards
+  through the session config.
+- `GET /api/ai/lanes` lists open lanes with the branch, changed file count
+  and ahead/behind (against the upstream once the branch is pushed, else the
+  base branch).
+- `POST /api/ai/lanes/:id/finish` removes the worktree and keeps the branch.
+  While the lane has uncommitted files or commits on no remote it refuses
+  with `LANE_HAS_UNSAVED_WORK`, the list of files and commits, and a
+  confirmation code; send the request again with `confirm: <code>` to
+  proceed. The code only covers the work it named.
+
+Worktrees live under `<agent data dir>/lanes/<repo>-<hash>/<lane>`, never
+inside your repository. Git always runs without a shell. Limits per agent:
+`VIBE_AI_MAX_LANES` open lanes (default 8) and `VIBE_AI_LANES_MIN_FREE_MB`
+free disk (default 2048). Creating, finishing and refusing lanes is written
+to the agent's audit log (`ai.lane.*` events). When the agent starts it
+marks lanes whose folder was deleted as missing and registers worktrees it
+finds under the lanes folder without a record, so nothing is lost track of.
+
 ## Requirements
 
 - VibeControls Agent >= 1.1.0

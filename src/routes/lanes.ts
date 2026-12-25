@@ -1,0 +1,167 @@
+/**
+ * Lane REST routes (BOFF-23750). Mounted under /api/ai.
+ *
+ *   GET  /lanes/repo?path=<folder>   Is the folder a Git repository, and
+ *                                    which branches can a lane start from?
+ *   GET  /lanes                      Open lanes with branch, changed files
+ *                                    and ahead/behind (filters: vibeId,
+ *                                    sessionId, repoRoot, includeFinished).
+ *   GET  /lanes/:id                  One lane with its live state.
+ *   POST /lanes                      Create a lane without a session.
+ *   POST /lanes/:id/finish           Remove the worktree, keep the branch.
+ *                                    Refuses with LANE_HAS_UNSAVED_WORK and
+ *                                    a confirmation code while work would be
+ *                                    lost; repeat with `confirm` to proceed.
+ *   POST /lanes/recover              Re-run the restart scan.
+ *
+ * Sessions start in a lane through POST /sessions with a `lane` field (see
+ * routes/sessions.ts).
+ */
+
+import { Elysia, t } from "elysia";
+import type { LaneDatabase } from "../db/lanes.js";
+import type { SessionDatabase } from "../db/sessions.js";
+import { LaneError, type LaneService } from "../services/lanes.js";
+
+export interface LaneRouteDeps {
+  laneDb: LaneDatabase;
+  lanes: LaneService;
+  sessionDb: SessionDatabase;
+}
+
+/** Sends a LaneError as its JSON body; anything else is rethrown. */
+export function laneErrorResponse(
+  err: unknown,
+  set: { status?: number | string },
+): Record<string, unknown> {
+  if (err instanceof LaneError) {
+    set.status = err.status;
+    return err.toBody();
+  }
+  throw err;
+}
+
+export function createLaneRoutes(deps: LaneRouteDeps) {
+  const { laneDb, lanes, sessionDb } = deps;
+
+  const limits = () => ({
+    max: lanes.maxLanes,
+    open: laneDb.open().length,
+    minFreeMb: Math.floor(lanes.minFreeBytes / (1024 * 1024)),
+  });
+
+  return new Elysia()
+    .get(
+      "/lanes/repo",
+      async ({ query }) => ({
+        ...(await lanes.inspectRepo(query.path)),
+        limits: limits(),
+      }),
+      { query: t.Object({ path: t.String({ minLength: 1 }) }) },
+    )
+    .get(
+      "/lanes",
+      async ({ query }) => {
+        const page = laneDb.list(
+          {
+            vibeId: query.vibeId,
+            sessionId: query.sessionId,
+            repoRoot: query.repoRoot,
+            includeFinished:
+              query.includeFinished === "1" || query.includeFinished === "true",
+          },
+          {
+            limit: query.limit ? Number.parseInt(query.limit, 10) : 100,
+            offset: query.offset ? Number.parseInt(query.offset, 10) : 0,
+          },
+        );
+        return {
+          items: await lanes.views(page.items),
+          total: page.total,
+          hasMore: page.hasMore,
+          limits: limits(),
+        };
+      },
+      {
+        query: t.Object({
+          vibeId: t.Optional(t.String()),
+          sessionId: t.Optional(t.String()),
+          repoRoot: t.Optional(t.String()),
+          includeFinished: t.Optional(t.String()),
+          limit: t.Optional(t.String()),
+          offset: t.Optional(t.String()),
+        }),
+      },
+    )
+    .get(
+      "/lanes/:id",
+      async ({ params, set }) => {
+        const lane = laneDb.getById(params.id);
+        if (!lane) {
+          set.status = 404;
+          return {
+            error: "Lane not found",
+            code: "LANE_NOT_FOUND",
+            nextStep: "Refresh the session list.",
+          };
+        }
+        return lanes.view(lane);
+      },
+      { params: t.Object({ id: t.String() }) },
+    )
+    .post(
+      "/lanes",
+      async ({ body, set }) => {
+        try {
+          const lane = await lanes.create({
+            repoPath: body.repoPath,
+            baseRef: body.baseRef,
+            branch: body.branch,
+            name: body.name,
+            vibeId: body.vibeId ?? null,
+            createdByUserId: body.createdByUserId ?? null,
+          });
+          set.status = 201;
+          return lanes.view(lane);
+        } catch (err) {
+          return laneErrorResponse(err, set);
+        }
+      },
+      {
+        body: t.Object({
+          repoPath: t.String({ minLength: 1 }),
+          baseRef: t.Optional(t.String()),
+          branch: t.Optional(t.String()),
+          name: t.Optional(t.String()),
+          vibeId: t.Optional(t.String()),
+          createdByUserId: t.Optional(t.String()),
+        }),
+      },
+    )
+    .post(
+      "/lanes/:id/finish",
+      async ({ params, body, set }) => {
+        const lane = laneDb.getById(params.id);
+        const session = lane?.sessionId
+          ? sessionDb.getById(lane.sessionId)
+          : null;
+        try {
+          return await lanes.finish(params.id, {
+            confirm: body?.confirm,
+            sessionBusy: session?.status === "processing",
+          });
+        } catch (err) {
+          return laneErrorResponse(err, set);
+        }
+      },
+      {
+        params: t.Object({ id: t.String() }),
+        body: t.Optional(
+          t.Object({
+            confirm: t.Optional(t.String()),
+          }),
+        ),
+      },
+    )
+    .post("/lanes/recover", () => lanes.recover());
+}
