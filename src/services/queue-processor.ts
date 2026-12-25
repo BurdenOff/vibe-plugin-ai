@@ -23,7 +23,11 @@ import {
   applySessionMcpSelection,
   providerSessionConfig,
 } from "./session-mcp.js";
-import { trackActivity, type ActivityReporter } from "./activity-events.js";
+import {
+  sessionAttentionFields,
+  trackActivity,
+  type ActivityReporter,
+} from "./activity-events.js";
 
 const SAFETY_INTERVAL_MS = 60_000;
 
@@ -225,6 +229,7 @@ export class QueueProcessor {
       origin: "queue",
       queueItemId,
       model: sessionConfig?.["model"] as string | undefined,
+      ...sessionAttentionFields(sessionConfig),
     });
 
     try {

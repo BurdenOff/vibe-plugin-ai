@@ -29,6 +29,7 @@ import {
   providerSessionConfig,
 } from "../services/session-mcp.js";
 import {
+  sessionAttentionFields,
   trackActivity,
   type ActivityReporter,
 } from "../services/activity-events.js";
@@ -149,6 +150,7 @@ export function createDispatchRoutes(deps: DispatchRouteDeps) {
       sessionName: session.name,
       origin: "dispatch",
       model: sessionConfig?.["model"] as string | undefined,
+      ...sessionAttentionFields(sessionConfig),
     });
 
     try {

@@ -17,6 +17,13 @@
  * provider, session id and name, model, duration, token counts and, for
  * failures, a shortened error message.
  *
+ * "Needs you" (BOFF-23749): the events also carry the session's permission
+ * mode (a turn run in `plan` mode ends with a plan waiting for review) and
+ * the id of the person who created the session, so the workspace can tell
+ * that person when a long turn finishes, fails or leaves a plan. The
+ * workspace checks that person may reach this agent and falls back to the
+ * agent's owner otherwise.
+ *
  * Delivery is fire-and-forget: a slow or failing gateway never delays or
  * fails the prompt. Pending reports are bounded; when the workspace
  * refuses events (quota reached, no permission) the reporter pauses for a
@@ -53,6 +60,38 @@ export interface ActivityEventInput {
   outputTokens?: number;
   error?: string;
   queueItemId?: string;
+  /** Permission mode the turn ran in ("plan" ends with a plan for review). */
+  permissionMode?: string;
+  /** Id of the person who created the session (session config `createdByUserId`). */
+  sessionOwnerId?: string;
+}
+
+const PERMISSION_MODES = new Set(["plan", "acceptEdits", "fullAuto"]);
+const MAX_ID_LENGTH = 255;
+
+/**
+ * The "Needs you" fields of a session (BOFF-23749): its permission mode (an
+ * override for this turn wins over the stored one) and its creator.
+ */
+export function sessionAttentionFields(
+  config: Record<string, unknown> | undefined,
+  permissionModeOverride?: string,
+): Pick<ActivityEventInput, "permissionMode" | "sessionOwnerId"> {
+  const fields: Pick<ActivityEventInput, "permissionMode" | "sessionOwnerId"> =
+    {};
+  const mode = permissionModeOverride ?? config?.["permissionMode"];
+  if (typeof mode === "string" && PERMISSION_MODES.has(mode)) {
+    fields.permissionMode = mode;
+  }
+  const owner = config?.["createdByUserId"];
+  if (
+    typeof owner === "string" &&
+    owner.trim() &&
+    owner.length <= MAX_ID_LENGTH
+  ) {
+    fields.sessionOwnerId = owner.trim();
+  }
+  return fields;
 }
 
 /** The slice of the host surface the reporter needs. */
@@ -134,6 +173,8 @@ export function buildEventInput(
   if (outputTokens !== undefined) payload["outputTokens"] = outputTokens;
   if (event.error) payload["error"] = shorten(event.error);
   if (event.queueItemId) payload["queueItemId"] = event.queueItemId;
+  if (event.permissionMode) payload["permissionMode"] = event.permissionMode;
+  if (event.sessionOwnerId) payload["sessionOwnerId"] = event.sessionOwnerId;
 
   return {
     agentId: agentRecordId,
