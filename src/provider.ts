@@ -358,6 +358,20 @@ export interface AIAgentProvider {
   healthCheck(): Promise<{ ok: boolean; message?: string }>;
 
   /**
+   * Install and readiness state shown in the provider picker and in
+   * `vibe ai list` (BOFF-33913). Optional: when missing, `healthCheck()`
+   * decides both `installed` and `ready`. `nextStep` tells the user what to
+   * do, e.g. "Run `gh auth login`" or "Install Node.js 20 or newer".
+   */
+  getReadiness?(): Promise<{
+    installed: boolean;
+    ready: boolean;
+    version?: string;
+    message?: string;
+    nextStep?: string;
+  }>;
+
+  /**
    * List available models for this provider.
    * Optional — returns empty array if not implemented.
    */

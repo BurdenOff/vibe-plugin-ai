@@ -1,10 +1,9 @@
 import { readFileSync } from "node:fs";
 import type { Command } from "commander";
-import { Elysia } from "elysia";
+import { Elysia, t } from "elysia";
 import {
   runMultimode,
   pickOutputMode,
-  maybePrintJson,
   provisionMetaProviders,
 } from "@vibecontrols/plugin-sdk";
 import {
@@ -49,6 +48,13 @@ import type {
 import { createInstructionRoutes } from "./routes/instructions.js";
 import { createContextFileRoutes } from "./routes/context-files.js";
 import { QueueProcessor } from "./services/queue-processor.js";
+import { buildToolRows } from "./services/ai-tools.js";
+import { registerAiToolCommands } from "./services/ai-tool-commands.js";
+import {
+  ProviderStatusTracker,
+  chooseDefaultProvider,
+  type ReadinessSource,
+} from "./services/provider-status.js";
 
 /**
  * @vibecontrols/vibe-plugin-ai v4.0.0
@@ -121,9 +127,20 @@ export interface AIProviderSummary {
   >;
   capabilities?: AIProviderCapabilities;
   prereqApiPrefix?: string;
+  /** The default the agent registered (BOFF-33913); `isDefault` may differ when that provider cannot run. */
+  configuredDefault: boolean;
+  /** Whether the provider's CLI or SDK is present. Absent until the first status check. */
+  installed?: boolean;
+  /** Whether a session can start now (installed and, where the provider can tell, configured). */
+  ready?: boolean;
+  version?: string;
+  statusMessage?: string;
+  /** What the user should do to make the provider ready. */
+  nextStep?: string;
+  statusCheckedAt?: string;
 }
 
-interface RegisteredAIProvider {
+interface RegisteredAIProvider extends ReadinessSource {
   readonly name?: string;
   getMode?: () => ProviderMode;
   getSupportedModes?: () => ProviderMode[];
@@ -309,62 +326,7 @@ export type { QueueItem, QueueStatus } from "./db/queue.js";
 
 export type { AIFileRecord, CreateFileInput } from "./db/files.js";
 
-// ── Tool Definitions ─────────────────────────────────────────────────────
-
-interface AiTool {
-  name: string;
-  displayName: string;
-  detectCommand: string;
-  installCommand?: string;
-  configFiles: string[];
-  description: string;
-}
-
-const AI_TOOLS: AiTool[] = [
-  {
-    name: "claude-code",
-    displayName: "Claude Code",
-    detectCommand: "claude",
-    installCommand: "npm install -g @anthropic-ai/claude-code",
-    configFiles: ["CLAUDE.md", ".claude/settings.json"],
-    description: "Anthropic's AI coding agent",
-  },
-  {
-    name: "opencode",
-    displayName: "OpenCode",
-    detectCommand: "opencode",
-    installCommand: "npm install -g opencode",
-    configFiles: ["OPENCODE.md", ".opencode/config.json"],
-    description: "Open-source AI coding assistant",
-  },
-  {
-    name: "codex",
-    displayName: "OpenAI Codex CLI",
-    detectCommand: "codex",
-    installCommand: "npm install -g @openai/codex",
-    configFiles: ["AGENTS.md", "codex.json"],
-    description: "OpenAI's Codex CLI agent",
-  },
-  {
-    name: "copilot",
-    displayName: "GitHub Copilot",
-    detectCommand: "github-copilot-cli",
-    installCommand: "npm install -g @githubnext/github-copilot-cli",
-    configFiles: [".github/copilot-instructions.md"],
-    description: "GitHub Copilot in the CLI",
-  },
-  {
-    name: "cursor-agent",
-    displayName: "Cursor Agent",
-    detectCommand: "cursor",
-    configFiles: [".cursor/rules", ".cursorrules"],
-    description: "Cursor AI code editor agent",
-  },
-];
-
 // ── Helper Functions ─────────────────────────────────────────────────────
-
-import { join } from "node:path";
 
 const SECRET_KEY_RE = /(token|secret|password|apikey|api_key)/i;
 
@@ -386,60 +348,6 @@ function redactSecrets<T>(value: T): T {
   return value;
 }
 
-function isToolInstalled(tool: AiTool): {
-  installed: boolean;
-  version: string;
-} {
-  try {
-    const proc = Bun.spawnSync([tool.detectCommand, "--version"], {
-      timeout: 5000,
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    if (proc.exitCode === 0) {
-      return { installed: true, version: proc.stdout.toString().trim() };
-    }
-    return { installed: false, version: "" };
-  } catch {
-    return { installed: false, version: "" };
-  }
-}
-
-function runInstallCommand(command: string): boolean {
-  const parts = command.split(" ");
-  const proc = Bun.spawnSync(parts, {
-    timeout: 120_000,
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  return proc.exitCode === 0;
-}
-
-function findConfigFiles(tool: AiTool, directory: string): string[] {
-  return tool.configFiles.filter((f) => {
-    try {
-      return Bun.file(join(directory, f)).size > 0;
-    } catch {
-      return false;
-    }
-  });
-}
-
-function generateStarterConfig(tool: AiTool): string {
-  switch (tool.name) {
-    case "claude-code":
-      return `# CLAUDE.md\n\nThis file provides guidance to Claude Code when working with this project.\n\n## Project Overview\n\n<!-- Describe your project here -->\n\n## Build & Development Commands\n\n\`\`\`bash\nbun run dev\nbun run build\nbun run test\n\`\`\`\n`;
-    case "codex":
-      return `# AGENTS.md\n\nInstructions for AI agents working on this project.\n\n## Project Overview\n\n<!-- Describe your project here -->\n`;
-    case "copilot":
-      return `# Copilot Instructions\n\n## Project Context\n\n<!-- Describe your project for GitHub Copilot -->\n`;
-    case "cursor-agent":
-      return `# Cursor Rules\n\n## Project Overview\n\n<!-- Describe your project here -->\n`;
-    default:
-      return `# ${tool.displayName} Configuration\n\n<!-- Add your configuration here -->\n`;
-  }
-}
-
 // ── Pure helpers (no state) ──────────────────────────────────────────────
 
 function providerDisplayName(name: string): string {
@@ -449,6 +357,28 @@ function providerDisplayName(name: string): string {
     .filter(Boolean)
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
     .join(" ");
+}
+
+function readinessFields(
+  state: ReturnType<ProviderStatusTracker["get"]>,
+): Pick<
+  AIProviderSummary,
+  | "installed"
+  | "ready"
+  | "version"
+  | "statusMessage"
+  | "nextStep"
+  | "statusCheckedAt"
+> {
+  if (!state) return {};
+  return {
+    installed: state.installed,
+    ready: state.ready,
+    ...(state.version ? { version: state.version } : {}),
+    ...(state.message ? { statusMessage: state.message } : {}),
+    ...(state.nextStep ? { nextStep: state.nextStep } : {}),
+    statusCheckedAt: state.checkedAt,
+  };
 }
 
 function normalizeModes(modes: ProviderMode[] | undefined): ProviderMode[] {
@@ -554,11 +484,39 @@ export const createPlugin: VibePluginFactory = (
   const getAIProvider = (agentType: string): unknown | undefined =>
     hostServicesRef?.serviceRegistry?.getProviderByName("ai", agentType);
 
+  const providerStatus = new ProviderStatusTracker();
+
+  /**
+   * Refresh the install/readiness state of every registered provider
+   * (cached for 30 s; `force` asks again, e.g. after a prereq install).
+   */
+  const refreshProviderStatus = async (
+    options: { force?: boolean } = {},
+  ): Promise<void> => {
+    const registry = hostServicesRef?.serviceRegistry;
+    if (!registry) return;
+    await providerStatus.refresh(
+      registry.listProvidersForType("ai").map((entry) => ({
+        name: entry.pluginName,
+        provider: registry.getProviderByName<RegisteredAIProvider>(
+          "ai",
+          entry.pluginName,
+        ),
+      })),
+      options,
+    );
+  };
+
   const listAIProviders = (): AIProviderSummary[] => {
     const registry = hostServicesRef?.serviceRegistry;
     if (!registry) return [];
 
-    return registry.listProvidersForType("ai").map((entry) => {
+    const entries = registry.listProvidersForType("ai");
+    const effectiveDefault = chooseDefaultProvider(entries, (name) =>
+      providerStatus.get(name),
+    );
+
+    return entries.map((entry) => {
       const provider = registry.getProviderByName<RegisteredAIProvider>(
         "ai",
         entry.pluginName,
@@ -598,7 +556,8 @@ export const createPlugin: VibePluginFactory = (
         name: provider?.name ?? entry.pluginName,
         displayName:
           provider?.getDisplayName?.() ?? providerDisplayName(entry.pluginName),
-        isDefault: entry.isDefault,
+        isDefault: entry.pluginName === effectiveDefault,
+        configuredDefault: entry.isDefault,
         currentMode,
         defaultMode,
         supportedModes,
@@ -611,8 +570,18 @@ export const createPlugin: VibePluginFactory = (
         supportedPermissionModesByMode,
         ...(capabilities ? { capabilities } : {}),
         prereqApiPrefix: provider?.getPrereqApiPrefix?.(),
+        ...readinessFields(providerStatus.get(entry.pluginName)),
       };
     });
+  };
+
+  const listAIProvidersWithStatus = async (
+    options: {
+      force?: boolean;
+    } = {},
+  ): Promise<AIProviderSummary[]> => {
+    await refreshProviderStatus(options);
+    return listAIProviders();
   };
 
   /**
@@ -821,23 +790,20 @@ export const createPlugin: VibePluginFactory = (
 
       const app = new Elysia();
 
-      // Tool detection (inline)
-      app.get("/tools", () => ({
-        tools: AI_TOOLS.map((tool) => {
-          const { installed, version } = isToolInstalled(tool);
-          const configs = findConfigFiles(tool, process.cwd());
+      // Tool detection: the registered AI providers with their live state,
+      // plus the known tools whose provider plugin is not installed yet
+      // (BOFF-33913). Same rows as `vibe ai list`.
+      app.get(
+        "/tools",
+        async ({ query }) => {
+          const force = query.refresh === "1" || query.refresh === "true";
+          const providers = await listAIProvidersWithStatus({ force });
           return {
-            name: tool.name,
-            displayName: tool.displayName,
-            description: tool.description,
-            installed,
-            version: installed ? version.split("\n")[0] : "",
-            configFiles: tool.configFiles,
-            foundConfigs: configs,
-            installCommand: tool.installCommand,
+            tools: buildToolRows(providers, process.cwd()),
           };
-        }),
-      }));
+        },
+        { query: t.Object({ refresh: t.Optional(t.String()) }) },
+      );
 
       // Mount sub-route modules
       const subRoutes = [
@@ -849,6 +815,7 @@ export const createPlugin: VibePluginFactory = (
           queueDb: getQueueDb(),
           getAIProvider,
           listAIProviders,
+          listAIProvidersWithStatus,
           hostServices: deps?.hostServices,
           activity,
         }),
@@ -1015,377 +982,8 @@ export const createPlugin: VibePluginFactory = (
             "AI orchestration — tools, prompts, contexts, sessions, dispatch",
           );
 
-      // ── vibe ai list ────────────────────────────────────────────────
-      aiCmd
-        .command("list")
-        .description("List all supported AI tools and their status")
-        .option(
-          "--cwd <dir>",
-          "Project directory to check configs",
-          process.cwd(),
-        )
-        .option("--json", "Emit JSON")
-        .option("--plain", "Force plain text output")
-        .action(
-          async (options: { cwd: string; json?: boolean; plain?: boolean }) => {
-            interface ToolRow {
-              tool: AiTool;
-              installed: boolean;
-              version: string;
-              configs: string[];
-            }
-            await runMultimode<ToolRow[]>({
-              mode: pickOutputMode(options),
-              fetchData: () =>
-                AI_TOOLS.map((tool) => {
-                  const { installed, version } = isToolInstalled(tool);
-                  const configs = findConfigFiles(tool, options.cwd);
-                  return { tool, installed, version, configs };
-                }),
-              plain: (rows) => {
-                console.log("\n  \x1b[1m── AI Tools ──\x1b[0m\n");
-                for (const { tool, installed, version, configs } of rows) {
-                  const icon = installed
-                    ? "\x1b[32m✓\x1b[0m"
-                    : "\x1b[31m✗\x1b[0m";
-                  const versionStr = installed
-                    ? ` (${version.split("\n")[0]})`
-                    : "";
-                  console.log(
-                    `  ${icon} \x1b[1m${tool.displayName}\x1b[0m${versionStr}`,
-                  );
-                  console.log(`    ${tool.description}`);
-                  console.log(
-                    configs.length > 0
-                      ? `    Config: ${configs.join(", ")}`
-                      : "    Config: (none found)",
-                  );
-                  console.log();
-                }
-              },
-              interactive: async (rows) => {
-                const tableRows: TableRow[] = rows.map(
-                  ({ tool, installed, version, configs }) => ({
-                    id: tool.name,
-                    label: tool.displayName,
-                    hint: installed
-                      ? `installed${version ? " " + version.split("\n")[0] : ""}`
-                      : "not installed",
-                    detail: [
-                      `\x1b[1m${tool.displayName}\x1b[0m`,
-                      "",
-                      `  Status:    ${installed ? "installed" : "not installed"}`,
-                      `  Version:   ${installed ? version.split("\n")[0] : "-"}`,
-                      `  Detect:    ${tool.detectCommand}`,
-                      `  Install:   ${tool.installCommand ?? "(manual)"}`,
-                      `  Configs:   ${tool.configFiles.join(", ")}`,
-                      `  Found:     ${configs.length > 0 ? configs.join(", ") : "(none)"}`,
-                      "",
-                      `  ${tool.description}`,
-                    ].join("\n"),
-                  }),
-                );
-                await interactiveTable({
-                  title: `vibe ai list — ${rows.length} tool(s)`,
-                  rows: tableRows,
-                  footer: "↑/↓ navigate · q to quit",
-                });
-              },
-              json: (rows) =>
-                redactSecrets(
-                  rows.map(({ tool, installed, version, configs }) => ({
-                    name: tool.name,
-                    displayName: tool.displayName,
-                    description: tool.description,
-                    installed,
-                    version: installed ? version.split("\n")[0] : "",
-                    detectCommand: tool.detectCommand,
-                    installCommand: tool.installCommand ?? null,
-                    configFiles: tool.configFiles,
-                    foundConfigs: configs,
-                  })),
-                ),
-            });
-          },
-        );
-
-      // ── vibe ai install <tool> ──────────────────────────────────────
-      aiCmd
-        .command("install")
-        .description("Install an AI tool")
-        .argument(
-          "<tool>",
-          `Tool name (${AI_TOOLS.map((t) => t.name).join(", ")})`,
-        )
-        .option("--json", "Emit JSON result")
-        .action((toolName: string, options: { json?: boolean }) => {
-          const tool = AI_TOOLS.find((t) => t.name === toolName);
-          if (!tool) {
-            if (
-              maybePrintJson(options, {
-                ok: false,
-                action: "install",
-                tool: toolName,
-                error: `Unknown tool '${toolName}'`,
-                available: AI_TOOLS.map((t) => t.name),
-              })
-            ) {
-              process.exit(1);
-            }
-            console.error(
-              `\x1b[31mError:\x1b[0m Unknown tool '${toolName}'. Available: ${AI_TOOLS.map((t) => t.name).join(", ")}`,
-            );
-            process.exit(1);
-          }
-          if (!tool.installCommand) {
-            if (
-              maybePrintJson(options, {
-                ok: false,
-                action: "install",
-                tool: tool.name,
-                error: `'${tool.displayName}' must be installed manually.`,
-              })
-            ) {
-              process.exit(1);
-            }
-            console.error(
-              `\x1b[31mError:\x1b[0m '${tool.displayName}' must be installed manually.`,
-            );
-            process.exit(1);
-          }
-          const { installed: alreadyInstalled, version } =
-            isToolInstalled(tool);
-          if (alreadyInstalled) {
-            if (
-              maybePrintJson(options, {
-                ok: true,
-                action: "install",
-                tool: tool.name,
-                alreadyInstalled: true,
-                version: version.split("\n")[0],
-              })
-            ) {
-              return;
-            }
-            console.log(
-              `  \x1b[32m✓ ${tool.displayName} is already installed.\x1b[0m`,
-            );
-            return;
-          }
-          if (!options.json) {
-            console.log(`  Installing ${tool.displayName}...`);
-          }
-          const success = runInstallCommand(tool.installCommand);
-          if (success) {
-            if (
-              maybePrintJson(options, {
-                ok: true,
-                action: "install",
-                tool: tool.name,
-                alreadyInstalled: false,
-                installCommand: tool.installCommand,
-              })
-            ) {
-              return;
-            }
-            console.log(
-              `\n  \x1b[32m✓ ${tool.displayName} installed successfully.\x1b[0m\n`,
-            );
-          } else {
-            if (
-              maybePrintJson(options, {
-                ok: false,
-                action: "install",
-                tool: tool.name,
-                error: `Failed to install ${tool.displayName}`,
-                installCommand: tool.installCommand,
-              })
-            ) {
-              process.exit(1);
-            }
-            console.error(
-              `\n  \x1b[31m✗ Failed to install ${tool.displayName}.\x1b[0m`,
-            );
-            console.error(`  Try manually: ${tool.installCommand}\n`);
-            process.exit(1);
-          }
-        });
-
-      // ── vibe ai init <tool> ─────────────────────────────────────────
-      aiCmd
-        .command("init")
-        .description("Initialize AI tool config in the current project")
-        .argument("<tool>", "Tool name")
-        .option("--cwd <dir>", "Project directory", process.cwd())
-        .option("--json", "Emit JSON result")
-        .action(
-          async (
-            toolName: string,
-            options: { cwd: string; json?: boolean },
-          ) => {
-            const tool = AI_TOOLS.find((t) => t.name === toolName);
-            if (!tool) {
-              if (
-                maybePrintJson(options, {
-                  ok: false,
-                  action: "init",
-                  tool: toolName,
-                  error: `Unknown tool '${toolName}'`,
-                })
-              ) {
-                process.exit(1);
-              }
-              console.error(
-                `\x1b[31mError:\x1b[0m Unknown tool '${toolName}'.`,
-              );
-              process.exit(1);
-            }
-            const dir = options.cwd;
-            const primaryConfig = tool.configFiles[0];
-            if (primaryConfig === undefined) {
-              if (
-                maybePrintJson(options, {
-                  ok: false,
-                  action: "init",
-                  tool: tool.name,
-                  error: `Tool '${tool.name}' declares no config files`,
-                })
-              ) {
-                process.exit(1);
-              }
-              console.error(
-                `\x1b[31mError:\x1b[0m Tool '${tool.name}' declares no config files.`,
-              );
-              process.exit(1);
-            }
-            const configPath = join(dir, primaryConfig);
-            try {
-              if (Bun.file(configPath).size >= 0) {
-                if (
-                  maybePrintJson(options, {
-                    ok: true,
-                    action: "init",
-                    tool: tool.name,
-                    alreadyExists: true,
-                    configFile: primaryConfig,
-                    directory: dir,
-                  })
-                ) {
-                  return;
-                }
-                console.log(
-                  `  \x1b[33m⚠\x1b[0m  ${primaryConfig} already exists in ${dir}`,
-                );
-                return;
-              }
-            } catch {
-              // File doesn't exist — proceed
-            }
-            const { mkdirSync } = await import("node:fs");
-            const segments = primaryConfig.split("/");
-            if (segments.length > 1) {
-              mkdirSync(join(dir, ...segments.slice(0, -1)), {
-                recursive: true,
-              });
-            }
-            const content = generateStarterConfig(tool);
-            await Bun.write(configPath, content);
-            if (
-              maybePrintJson(options, {
-                ok: true,
-                action: "init",
-                tool: tool.name,
-                alreadyExists: false,
-                configFile: primaryConfig,
-                directory: dir,
-              })
-            ) {
-              return;
-            }
-            console.log(
-              `\n  \x1b[32m✓ Created ${primaryConfig}\x1b[0m in ${dir}\n`,
-            );
-          },
-        );
-
-      // ── vibe ai check ───────────────────────────────────────────────
-      aiCmd
-        .command("check")
-        .description("Check which AI tools are installed")
-        .option("--json", "Emit JSON")
-        .option("--plain", "Force plain text output")
-        .action(async (options: { json?: boolean; plain?: boolean }) => {
-          interface CheckRow {
-            tool: AiTool;
-            installed: boolean;
-            version: string;
-          }
-          await runMultimode<CheckRow[]>({
-            mode: pickOutputMode(options),
-            fetchData: () =>
-              AI_TOOLS.map((tool) => {
-                const { installed, version } = isToolInstalled(tool);
-                return { tool, installed, version };
-              }),
-            plain: (rows) => {
-              console.log("\n  \x1b[1m── AI Tool Check ──\x1b[0m\n");
-              let allInstalled = true;
-              for (const { tool, installed, version } of rows) {
-                const icon = installed
-                  ? "\x1b[32m✓\x1b[0m"
-                  : "\x1b[31m✗\x1b[0m";
-                console.log(
-                  `  ${icon} ${tool.displayName.padEnd(20)} ${installed ? version.split("\n")[0] : "not installed"}`,
-                );
-                if (!installed) allInstalled = false;
-              }
-              console.log();
-              if (!allInstalled) {
-                console.log(
-                  "  Install missing tools: \x1b[1mvibe ai install <tool>\x1b[0m\n",
-                );
-              }
-            },
-            interactive: async (rows) => {
-              const tableRows: TableRow[] = rows.map(
-                ({ tool, installed, version }) => ({
-                  id: tool.name,
-                  label: tool.displayName,
-                  hint: installed ? "ok" : "fail",
-                  detail: [
-                    `\x1b[1m${tool.displayName}\x1b[0m`,
-                    "",
-                    `  Status:    ${installed ? "ok (installed)" : "fail (not installed)"}`,
-                    `  Version:   ${installed ? version.split("\n")[0] : "-"}`,
-                    `  Detect:    ${tool.detectCommand}`,
-                    `  Install:   ${tool.installCommand ?? "(manual)"}`,
-                    "",
-                    installed
-                      ? "  All good."
-                      : `  Run: vibe ai install ${tool.name}`,
-                  ].join("\n"),
-                }),
-              );
-              await interactiveTable({
-                title: `vibe ai check — ${rows.filter((r) => r.installed).length}/${rows.length} installed`,
-                rows: tableRows,
-                footer: "↑/↓ navigate · q to quit",
-              });
-            },
-            json: (rows) =>
-              redactSecrets({
-                ok: rows.every((r) => r.installed),
-                checks: rows.map(({ tool, installed, version }) => ({
-                  name: tool.name,
-                  displayName: tool.displayName,
-                  installed,
-                  ok: installed,
-                  version: installed ? version.split("\n")[0] : null,
-                  message: installed ? "installed" : "not installed",
-                })),
-              }),
-          });
-        });
+      // ── vibe ai list | check | install | init (BOFF-33913) ───────────
+      registerAiToolCommands(aiCmd, { host: () => hostServices });
 
       // ── vibe ai prompts ─────────────────────────────────────────────
       const promptsCmd = aiCmd
