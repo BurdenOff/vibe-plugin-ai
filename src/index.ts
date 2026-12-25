@@ -253,11 +253,7 @@ export interface HostServices extends Omit<
  */
 type AiVibePlugin = Omit<
   VibePlugin,
-  | "createRoutes"
-  | "onServerStart"
-  | "onServerStop"
-  | "onCliSetup"
-  | "cliCommand"
+  "createRoutes" | "onServerStart" | "onCliSetup" | "cliCommand"
 > & {
   cliCommand: string;
   description: string;
@@ -268,7 +264,6 @@ type AiVibePlugin = Omit<
     hostServices: SdkHostServices,
   ) => void | Promise<void>;
   onServerReady?: (app: unknown, hostServices?: HostServices) => void;
-  onServerStop?: (hostServices: SdkHostServices) => void | Promise<void>;
 };
 
 // ── Re-exports ───────────────────────────────────────────────────────────

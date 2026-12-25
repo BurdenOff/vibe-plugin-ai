@@ -7,7 +7,10 @@ import type { HostServices } from "@vibecontrols/plugin-sdk";
 import {
   AgentRequestError,
   agentRequest,
-  resolveAgentTarget,
+  resolveAgentBaseUrl,
+  resolveApiKey,
+  resolveProfile,
+  type AgentTarget,
   type TargetFlags,
 } from "@vibecontrols/plugin-sdk/agent-client";
 
@@ -29,9 +32,27 @@ export interface AiRunCliOptions extends TargetFlags {
   json?: boolean;
 }
 
+/** The two host services the agent client reads. */
+type AgentLookupHost = Pick<HostServices, "getAgentBaseUrl" | "getConfig">;
+
 export interface AiCliDeps extends CliOutput {
-  host?: HostServices;
+  host?: AgentLookupHost;
   fetchImpl?: typeof fetch;
+}
+
+/** The agent, its key and the profile, as resolveAgentTarget picks them. */
+async function targetFor(
+  flags: TargetFlags,
+  host: AgentLookupHost | undefined,
+): Promise<AgentTarget> {
+  const profile = resolveProfile();
+  const baseUrl = resolveAgentBaseUrl(flags, host);
+  const key = await resolveApiKey(host, baseUrl);
+  return {
+    baseUrl,
+    profile,
+    headers: key ? { "x-agent-api-key": key } : {},
+  };
 }
 
 /** The agent's own outcome inside an error answer, when it sent one. */
@@ -70,7 +91,7 @@ export async function runAiRunViaAgent(
   deps: AiCliDeps = {},
 ): Promise<void> {
   try {
-    const target = await resolveAgentTarget(opts, deps.host);
+    const target = await targetFor(opts, deps.host);
     const request = {
       pluginPackage: PLUGIN_PACKAGE,
       fetchImpl: deps.fetchImpl,
@@ -119,7 +140,7 @@ export async function runAiSdkViaAgent(
   deps: AiCliDeps = {},
 ): Promise<void> {
   try {
-    const target = await resolveAgentTarget(opts, deps.host);
+    const target = await targetFor(opts, deps.host);
     let outcome: AiSdkOutcome;
     try {
       outcome = await agentRequest<AiSdkOutcome>(
