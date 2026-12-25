@@ -57,7 +57,7 @@ describe("catalog", () => {
     ]) {
       expect(names).toContain(n);
     }
-    expect(findCatalogTool("opencode")?.installHint).toContain("opencode-ai");
+    expect(findCatalogTool("opencode")?.installHint).toContain("opencode-ai@1");
     expect(findCatalogTool("copilot")?.installHint).toContain(
       "@github/copilot",
     );

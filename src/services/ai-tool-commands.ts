@@ -260,91 +260,85 @@ export function registerAiToolCommands(
       "Install an AI provider's CLI through its plugin (the same step as Plugins > Prerequisites in the app)",
     )
     .argument("<provider>", `Provider name (${knownNames()})`)
-    .option("--approve-sudo", "Run commands that need sudo", false)
     .option("--json", "Emit JSON result")
-    .action(
-      async (
-        name: string,
-        options: { json?: boolean; approveSudo?: boolean },
-      ) => {
-        const info = findCatalogTool(name);
-        const providerName = info?.name ?? name.trim().toLowerCase();
-        const host = deps.host();
-        const res = await callAgent(host, "/api/plugins/prereqs/install", {
-          method: "POST",
-          body: {
-            packageName: providerName,
-            approveSudo: Boolean(options.approveSudo),
-          },
-          ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
-        });
-        if (!res.ok) {
-          const reason =
-            res.status === 404
-              ? info
-                ? `The ${info.displayName} provider plugin is not installed in this agent. Add it with \`vibe plugin install ${info.packageName}\`, then run this again.`
-                : `Unknown provider '${name}'. Known providers: ${knownNames()}.`
-              : res.status === 0
-                ? `Agent not reachable at ${agentBaseUrl(host)} (${res.error}). Start it with \`vibe start\`${info ? `, or install by hand: ${info.installHint}` : ""}.`
-                : `The agent could not install ${providerName}: ${res.error}`;
-          if (
-            maybePrintJson(options, {
-              ok: false,
-              action: "install",
-              tool: providerName,
-              error: reason,
-            })
-          ) {
-            fail();
-            return;
-          }
-          err(`Error: ${reason}`);
+    .action(async (name: string, options: { json?: boolean }) => {
+      const info = findCatalogTool(name);
+      const providerName = info?.name ?? name.trim().toLowerCase();
+      const host = deps.host();
+      const res = await callAgent(host, "/api/plugins/prereqs/install", {
+        method: "POST",
+        // The AI provider CLIs install into the user's own folders, and
+        // the agent's prereq route does not run sudo commands, so there is
+        // no --approve-sudo here: a sudo step is shown for the user to run.
+        body: { packageName: providerName },
+        ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
+      });
+      if (!res.ok) {
+        const reason =
+          res.status === 404
+            ? info
+              ? `The ${info.displayName} provider plugin is not installed in this agent. Add it with \`vibe plugin install ${info.packageName}\`, then run this again.`
+              : `Unknown provider '${name}'. Known providers: ${knownNames()}.`
+            : res.status === 0
+              ? `Agent not reachable at ${agentBaseUrl(host)} (${res.error}). Start it with \`vibe start\`${info ? `, or install by hand: ${info.installHint}` : ""}.`
+              : `The agent could not install ${providerName}: ${res.error}`;
+        if (
+          maybePrintJson(options, {
+            ok: false,
+            action: "install",
+            tool: providerName,
+            error: reason,
+          })
+        ) {
           fail();
           return;
         }
-        const body = (res.body ?? {}) as {
-          satisfied?: boolean;
-          installed?: string[];
-          pendingSudo?: Array<{ name?: string; command?: string }>;
-          errors?: Array<{ name?: string; message?: string }>;
-        };
-        const satisfied = Boolean(body.satisfied);
-        const errors = body.errors ?? [];
-        const pendingSudo = body.pendingSudo ?? [];
-        if (
-          maybePrintJson(options, {
-            ok: satisfied,
-            action: "install",
-            tool: providerName,
-            installed: body.installed ?? [],
-            pendingSudo,
-            errors,
-          })
-        ) {
-          if (!satisfied) fail();
-          return;
-        }
-        if (satisfied) {
-          out(
-            `${info?.displayName ?? providerName} is installed. Check sign-in and readiness with \`vibe ai check\`.`,
-          );
-          return;
-        }
-        err(`${info?.displayName ?? providerName} is not installed yet.`);
-        for (const e of errors) {
-          err(`  ${e.name ?? providerName}: ${e.message ?? "no reason given"}`);
-        }
-        for (const ps of pendingSudo) {
-          err(
-            `  Needs sudo: ${ps.command ?? ps.name ?? ""} (run it yourself, or pass --approve-sudo)`,
-          );
-        }
-        if (errors.length === 0 && pendingSudo.length === 0 && info) {
-          err(`  Install it by hand: ${info.installHint}`);
-        }
+        err(`Error: ${reason}`);
         fail();
-      },
-    );
+        return;
+      }
+      const body = (res.body ?? {}) as {
+        satisfied?: boolean;
+        installed?: string[];
+        pendingSudo?: Array<{ name?: string; command?: string }>;
+        errors?: Array<{ name?: string; message?: string }>;
+      };
+      const satisfied = Boolean(body.satisfied);
+      const errors = body.errors ?? [];
+      const pendingSudo = body.pendingSudo ?? [];
+      if (
+        maybePrintJson(options, {
+          ok: satisfied,
+          action: "install",
+          tool: providerName,
+          installed: body.installed ?? [],
+          pendingSudo,
+          errors,
+        })
+      ) {
+        if (!satisfied) fail();
+        return;
+      }
+      if (satisfied) {
+        out(
+          `${info?.displayName ?? providerName} is installed. Check sign-in and readiness with \`vibe ai check\`.`,
+        );
+        return;
+      }
+      err(`${info?.displayName ?? providerName} is not installed yet.`);
+      for (const e of errors) {
+        err(`  ${e.name ?? providerName}: ${e.message ?? "no reason given"}`);
+      }
+      for (const ps of pendingSudo) {
+        err(
+          `  Needs sudo: ${ps.command ?? ps.name ?? ""} (run it yourself in a terminal, then run this again)`,
+        );
+      }
+      if (errors.length === 0 && pendingSudo.length === 0 && info) {
+        err(`  Install it by hand: ${info.installHint}`);
+      }
+      fail();
+    });
 
   // ── vibe ai init <provider> ───────────────────────────────────────
   aiCmd

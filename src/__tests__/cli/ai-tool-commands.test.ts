@@ -186,7 +186,7 @@ describe("vibe ai install", () => {
     );
     await h.run("install", "github-copilot");
     expect(seen[0]).toBe(
-      'POST http://agent.test/api/plugins/prereqs/install {"packageName":"copilot","approveSudo":false}',
+      'POST http://agent.test/api/plugins/prereqs/install {"packageName":"copilot"}',
     );
     expect(h.out.join("\n")).toContain("GitHub Copilot CLI is installed");
     expect(h.failed()).toBe(0);
@@ -229,7 +229,7 @@ describe("vibe ai install", () => {
     expect(unknown.err.join("\n")).toContain("Unknown provider 'nope'");
     const down = harness(routes(() => "throw"));
     await down.run("install", "opencode");
-    expect(down.err.join("\n")).toContain("npm install -g opencode-ai");
+    expect(down.err.join("\n")).toContain("npm install -g opencode-ai@1");
   });
 
   it("--json reports the result", async () => {

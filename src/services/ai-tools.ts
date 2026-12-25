@@ -72,7 +72,8 @@ export const AI_TOOL_CATALOG: readonly AiToolInfo[] = [
     packageName: "@vibecontrols/vibe-plugin-ai-opencode",
     detectCommand: "opencode",
     configFiles: ["AGENTS.md", "opencode.json"],
-    installHint: "npm install -g opencode-ai",
+    installHint:
+      "npm install -g opencode-ai@1 (OpenCode 2 is not supported yet)",
   },
   {
     name: "copilot",
