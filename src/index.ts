@@ -122,17 +122,46 @@ interface RegisteredAIProvider {
   getPrereqApiPrefix?: () => string;
 }
 
+/**
+ * What the agent passes to status sections and doctor checks. Agents from
+ * 2026.1225 add `profile` and `agentFetch`, a fetch that carries the agent
+ * API key and uses the profile path; older agents pass only `agentUrl`.
+ */
+export interface CliContributorContext {
+  agentUrl: string;
+  profile?: string;
+  agentFetch?: (path: string, init?: RequestInit) => Promise<Response>;
+}
+
+/**
+ * Call the agent's API from a CLI contributor: through `agentFetch` when the
+ * agent provides it, else a plain request as before. Without the key the
+ * agent answered 401, so `vibe doctor` warned on a healthy agent (BOFF-33912).
+ */
+export function callAgent(
+  ctx: Partial<CliContributorContext> | undefined,
+  path: string,
+): Promise<Response> {
+  if (ctx?.agentFetch) return ctx.agentFetch(path);
+  const base = (
+    ctx?.agentUrl ??
+    process.env.AGENT_URL ??
+    "http://localhost:3005"
+  ).replace(/\/+$/, "");
+  return fetch(`${base}${path}`);
+}
+
 export interface CliContributorRegistryLike {
   addStatusSection(section: {
     source: string;
     title: string;
-    render: (ctx: { agentUrl: string }) => Promise<string | null>;
-    json?: (ctx: { agentUrl: string }) => Promise<unknown>;
+    render: (ctx: CliContributorContext) => Promise<string | null>;
+    json?: (ctx: CliContributorContext) => Promise<unknown>;
     jsonKey?: string;
   }): void;
   addDoctorCheck(check: {
     source: string;
-    run: () => Promise<
+    run: (ctx?: CliContributorContext) => Promise<
       Array<{
         name: string;
         ok: boolean;
@@ -2324,9 +2353,9 @@ function registerStatusContributors(hostServices?: HostServices): void {
   reg.addStatusSection({
     source: "ai",
     title: "AI",
-    render: async ({ agentUrl }) => {
+    render: async (ctx) => {
       try {
-        const res = await fetch(`${agentUrl}/api/ai/sessions`);
+        const res = await callAgent(ctx, "/api/ai/sessions");
         if (!res.ok) return null;
         const data = (await res.json()) as unknown;
         const list = Array.isArray(data)
@@ -2349,9 +2378,9 @@ function registerStatusContributors(hostServices?: HostServices): void {
         return null;
       }
     },
-    json: async ({ agentUrl }) => {
+    json: async (ctx) => {
       try {
-        const res = await fetch(`${agentUrl}/api/ai/sessions`);
+        const res = await callAgent(ctx, "/api/ai/sessions");
         if (!res.ok) return null;
         return await res.json();
       } catch {
@@ -2363,13 +2392,9 @@ function registerStatusContributors(hostServices?: HostServices): void {
 
   reg.addDoctorCheck({
     source: "ai",
-    run: async () => {
+    run: async (ctx) => {
       try {
-        const port = (process.env.AGENT_URL ?? "http://localhost:3005").replace(
-          /\/+$/,
-          "",
-        );
-        const res = await fetch(`${port}/api/ai/providers`);
+        const res = await callAgent(ctx, "/api/ai/providers");
         if (!res.ok) {
           return [
             {
