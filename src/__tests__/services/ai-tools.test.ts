@@ -195,7 +195,7 @@ describe("callAgent", () => {
         getAgentBaseUrl: () => "http://127.0.0.1:4100/",
         getConfig: async (key) => (key === "static-api-key" ? "k" : undefined),
       },
-      "/api/x",
+      "/x",
       {
         method: "POST",
         body: { a: 1 },
@@ -203,7 +203,7 @@ describe("callAgent", () => {
       },
     );
     expect(res).toEqual({ ok: true, status: 200, body: { ok: 1 } });
-    expect(seen[0]?.url).toBe("http://127.0.0.1:4100/api/x");
+    expect(seen[0]?.url).toBe("http://127.0.0.1:4100/api/profiles/default/x");
     expect(seen[0]?.init?.headers?.["x-agent-api-key"]).toBe("k");
     expect(seen[0]?.init?.body).toBe('{"a":1}');
   });
@@ -241,13 +241,49 @@ describe("callAgent", () => {
             : "first";
         },
       },
-      "/api/ai/providers",
+      "/ai/providers",
       { agentUrl: "http://localhost:3999/", fetchFn: fakeFetch(200, {}, seen) },
     );
     expect(res.ok).toBe(true);
-    expect(seen[0]?.url).toBe("http://localhost:3999/api/ai/providers");
+    expect(seen[0]?.url).toBe(
+      "http://localhost:3999/api/profiles/default/ai/providers",
+    );
     expect(seen[0]?.init?.headers?.["x-agent-api-key"]).toBe("second");
     expect(asked[0]).toBe("static-api-key:http://localhost:3999");
+  });
+
+  it("calls the profile that VIBECONTROLS_PROFILE names", async () => {
+    const seen: Array<{ url: string; init?: Parameters<FetchFn>[1] }> = [];
+    const res = await callAgent(
+      {
+        getConfig: async (key) => (key === "static-api-key" ? "k" : undefined),
+      },
+      "/ai/providers?refresh=1",
+      {
+        agentUrl: "http://localhost:3005",
+        env: { VIBECONTROLS_PROFILE: "work" },
+        fetchFn: fakeFetch(200, { providers: [] }, seen),
+      },
+    );
+    expect(res.ok).toBe(true);
+    expect(seen[0]?.url).toBe(
+      "http://localhost:3005/api/profiles/work/ai/providers?refresh=1",
+    );
+    expect(seen[0]?.init?.headers?.["x-agent-api-key"]).toBe("k");
+  });
+
+  it("refuses an invalid profile name without calling the agent", async () => {
+    const seen: Array<{ url: string; init?: Parameters<FetchFn>[1] }> = [];
+    const res = await callAgent(null, "/ai/providers", {
+      env: { VIBECONTROLS_PROFILE: "../etc" },
+      fetchFn: fakeFetch(200, {}, seen),
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.status).toBe(0);
+      expect(res.error).toContain("VIBECONTROLS_PROFILE");
+    }
+    expect(seen).toHaveLength(0);
   });
 
   it("never sends the local key to a remote agent", async () => {

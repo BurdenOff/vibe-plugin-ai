@@ -92,7 +92,7 @@ describe("vibe ai list", () => {
   it("--plain lists the agent's providers without colour codes", async () => {
     const h = harness(
       routes((url) =>
-        url.endsWith("/api/ai/providers?refresh=1")
+        url.endsWith("/api/profiles/default/ai/providers?refresh=1")
           ? { status: 200, body: PROVIDERS }
           : { status: 404, body: {} },
       ),
@@ -186,7 +186,7 @@ describe("vibe ai install", () => {
     );
     await h.run("install", "github-copilot");
     expect(seen[0]).toBe(
-      'POST http://agent.test/api/plugins/prereqs/install {"packageName":"copilot"}',
+      'POST http://agent.test/api/profiles/default/plugins/prereqs/install {"packageName":"copilot"}',
     );
     expect(h.out.join("\n")).toContain("GitHub Copilot CLI is installed");
     expect(h.failed()).toBe(0);
@@ -197,7 +197,7 @@ describe("vibe ai install", () => {
     const h = harness(
       routes((url) => {
         seen.push(url);
-        return url.includes("/api/ai/providers")
+        return url.includes("/ai/providers")
           ? { status: 200, body: PROVIDERS }
           : { status: 200, body: { satisfied: true, installed: ["copilot"] } };
       }),
@@ -206,11 +206,42 @@ describe("vibe ai install", () => {
     await h.run("check", "--agent-url", "http://localhost:3999");
     await h.run("install", "copilot", "--agent-url", "http://localhost:3999");
     expect(seen).toEqual([
-      "http://localhost:3999/api/ai/providers?refresh=1",
-      "http://localhost:3999/api/ai/providers?refresh=1",
-      "http://localhost:3999/api/plugins/prereqs/install",
+      "http://localhost:3999/api/profiles/default/ai/providers?refresh=1",
+      "http://localhost:3999/api/profiles/default/ai/providers?refresh=1",
+      "http://localhost:3999/api/profiles/default/plugins/prereqs/install",
     ]);
     expect(h.failed()).toBe(0);
+  });
+
+  it("acts on the profile VIBECONTROLS_PROFILE names, like vibe ai run", async () => {
+    const saved = process.env.VIBECONTROLS_PROFILE;
+    process.env.VIBECONTROLS_PROFILE = "work";
+    try {
+      const seen: string[] = [];
+      const h = harness(
+        routes((url) => {
+          seen.push(url);
+          return url.includes("/ai/providers")
+            ? { status: 200, body: PROVIDERS }
+            : {
+                status: 200,
+                body: { satisfied: true, installed: ["copilot"] },
+              };
+        }),
+      );
+      await h.run("list", "--plain", "--agent-url", "http://localhost:3999");
+      await h.run("check", "--agent-url", "http://localhost:3999");
+      await h.run("install", "copilot", "--agent-url", "http://localhost:3999");
+      expect(seen).toEqual([
+        "http://localhost:3999/api/profiles/work/ai/providers?refresh=1",
+        "http://localhost:3999/api/profiles/work/ai/providers?refresh=1",
+        "http://localhost:3999/api/profiles/work/plugins/prereqs/install",
+      ]);
+      expect(h.failed()).toBe(0);
+    } finally {
+      if (saved === undefined) delete process.env.VIBECONTROLS_PROFILE;
+      else process.env.VIBECONTROLS_PROFILE = saved;
+    }
   });
 
   it("prints the plugin's errors and sudo steps when not satisfied", async () => {

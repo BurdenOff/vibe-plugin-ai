@@ -14,8 +14,10 @@
 import { join } from "node:path";
 import type { HostServices } from "@vibecontrols/plugin-sdk";
 import {
+  agentApiUrl,
   resolveAgentBaseUrl,
   resolveApiKey,
+  resolveProfile,
   type TargetFlags,
 } from "@vibecontrols/plugin-sdk/agent-client";
 
@@ -411,7 +413,12 @@ export function agentBaseUrl(
 }
 
 /**
- * Call the local agent's API with its key. Returns `{ ok: false, error }`
+ * Call the agent's API with its key, on the profile the commands act on.
+ * `path` is the API path below the profile, e.g. `/ai/providers`: it is
+ * sent as `<agent>/api/profiles/<profile>/ai/providers`, the same routing
+ * `vibe ai run` uses (the agent would send a bare `/api/...` path to the
+ * `default` profile). The profile comes from VIBECONTROLS_PROFILE, else
+ * `default` (the plugin SDK's resolveProfile). Returns `{ ok: false, error }`
  * with a readable reason instead of throwing.
  */
 export async function callAgent(
@@ -422,6 +429,8 @@ export async function callAgent(
     body?: unknown;
     fetchFn?: FetchFn;
     agentUrl?: string;
+    /** Environment to read VIBECONTROLS_PROFILE from (tests). */
+    env?: Record<string, string | undefined>;
   } = {},
 ): Promise<
   | { ok: true; status: number; body: unknown }
@@ -431,10 +440,14 @@ export async function callAgent(
   const fetchFn: FetchFn =
     options.fetchFn ?? ((input, init) => fetch(input, init));
   const headers: Record<string, string> = {};
+  let url: string;
   try {
+    // resolveProfile refuses an invalid VIBECONTROLS_PROFILE name.
+    const profile = resolveProfile(options.env ?? process.env);
+    url = agentApiUrl({ baseUrl: base, profile, headers: {} }, path);
     // The key of the agent at this URL (environment, then the host CLI);
     // never the local key for a remote agent.
-    const key = await resolveApiKey(host ?? undefined, base);
+    const key = await resolveApiKey(host ?? undefined, base, options.env);
     if (key) headers["x-agent-api-key"] = key;
   } catch (err) {
     // resolveApiKey refuses to send an environment key to a remote agent.
@@ -446,7 +459,7 @@ export async function callAgent(
   }
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
   try {
-    const res = await fetchFn(`${base}${path}`, {
+    const res = await fetchFn(url, {
       method: options.method ?? "GET",
       headers,
       ...(options.body !== undefined

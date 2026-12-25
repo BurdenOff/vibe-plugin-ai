@@ -59,7 +59,7 @@ export async function collectToolListing(
 ): Promise<ToolListing> {
   const host = deps.host();
   const agentUrl = agentBaseUrl(host, flags);
-  const res = await callAgent(host, "/api/ai/providers?refresh=1", {
+  const res = await callAgent(host, "/ai/providers?refresh=1", {
     agentUrl,
     ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
   });
@@ -290,7 +290,7 @@ export function registerAiToolCommands(
       const providerName = info?.name ?? name.trim().toLowerCase();
       const host = deps.host();
       const agentUrl = agentBaseUrl(host, { agentUrl: options.agentUrl });
-      const res = await callAgent(host, "/api/plugins/prereqs/install", {
+      const res = await callAgent(host, "/plugins/prereqs/install", {
         agentUrl,
         method: "POST",
         // The AI provider CLIs install into the user's own folders, and

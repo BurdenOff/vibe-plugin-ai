@@ -33,20 +33,20 @@ cannot run, the first ready provider (Claude, Codex, Gemini, OpenCode,
 Copilot, OpenAI Compatible, then the rest) is marked `isDefault`;
 `configuredDefault` keeps the agent's own choice.
 
-| Provider          | CLI        | Project file                      | Install by hand                                   |
-| ----------------- | ---------- | --------------------------------- | ------------------------------------------------- |
-| Claude Code       | `claude`   | `CLAUDE.md`                       | `npm install -g @anthropic-ai/claude-code`        |
-| OpenAI Codex CLI  | `codex`    | `AGENTS.md`                       | `npm install -g @openai/codex`                    |
-| Google Gemini CLI | `gemini`   | `GEMINI.md`                       | `npm install -g @google/gemini-cli` (Node 20+)    |
-| OpenCode          | `opencode` | `AGENTS.md`, `opencode.json`      | `npm install -g opencode-ai`                      |
-| GitHub Copilot    | `copilot`  | `.github/copilot-instructions.md` | `npm install -g @github/copilot` (Node 22+)       |
-| Crush             | `crush`    | `CRUSH.md`                        | `npm install -g @charmland/crush`                 |
-| Goose             | `goose`    | `.goosehints`                     | GitHub release of block/goose                     |
-| Aider             | `aider`    | `.aider.conf.yml`                 | `pipx install aider-chat` or `uv tool install`    |
-| Amp               | `amp`      | `AGENTS.md`                       | `bun add -g --trust @ampcode/cli`                 |
-| Pi                | `pi`       | `AGENTS.md`                       | `npm install -g @earendil-works/pi-coding-agent`  |
-| Plandex           | `plandex`  | -                                 | GitHub release of plandex-ai/plandex (no Windows) |
-| OpenAI Compatible | (SDK only) | -                                 | set `OPENAI_COMPAT_API_KEY`                       |
+| Provider          | CLI        | Project file                      | Install by hand                                                  |
+| ----------------- | ---------- | --------------------------------- | ---------------------------------------------------------------- |
+| Claude Code       | `claude`   | `CLAUDE.md`                       | `npm install -g @anthropic-ai/claude-code`                       |
+| OpenAI Codex CLI  | `codex`    | `AGENTS.md`                       | `npm install -g @openai/codex`                                   |
+| Google Gemini CLI | `gemini`   | `GEMINI.md`                       | `npm install -g @google/gemini-cli` (Node 20+)                   |
+| OpenCode          | `opencode` | `AGENTS.md`, `opencode.json`      | `npm install -g opencode-ai@1` (OpenCode 2 is not supported yet) |
+| GitHub Copilot    | `copilot`  | `.github/copilot-instructions.md` | `npm install -g @github/copilot` (Node 22+)                      |
+| Crush             | `crush`    | `CRUSH.md`                        | `npm install -g @charmland/crush`                                |
+| Goose             | `goose`    | `.goosehints`                     | GitHub release of block/goose                                    |
+| Aider             | `aider`    | `.aider.conf.yml`                 | `pipx install aider-chat` or `uv tool install`                   |
+| Amp               | `amp`      | `AGENTS.md`                       | `bun add -g --trust @ampcode/cli`                                |
+| Pi                | `pi`       | `AGENTS.md`                       | `npm install -g @earendil-works/pi-coding-agent`                 |
+| Plandex           | `plandex`  | -                                 | GitHub release of plandex-ai/plandex (no Windows)                |
+| OpenAI Compatible | (SDK only) | -                                 | set `OPENAI_COMPAT_API_KEY`                                      |
 
 ## CLI Commands
 
@@ -66,7 +66,8 @@ app) and prints the plugin's reason and next step when it cannot finish.
 When the agent is not running, the commands say so and `vibe ai list` falls
 back to detecting the known CLIs on this machine. Like `vibe ai run`, these
 commands accept `--agent-url http://localhost:<port>` to reach another local
-agent.
+agent, and act on the agent profile that `VIBECONTROLS_PROFILE` names
+(`default` when it is not set).
 
 ### Run a harness in a terminal session
 
