@@ -12,6 +12,12 @@
  */
 
 import { join } from "node:path";
+import type { HostServices } from "@vibecontrols/plugin-sdk";
+import {
+  resolveAgentBaseUrl,
+  resolveApiKey,
+  type TargetFlags,
+} from "@vibecontrols/plugin-sdk/agent-client";
 
 export type ToolProviderMode = "sdk" | "cli";
 
@@ -375,10 +381,12 @@ export function formatToolRowsPlain(
   return lines.join("\n");
 }
 
-export interface AgentAccess {
-  getAgentBaseUrl?: () => string;
-  getConfig?: (key: string) => Promise<string | undefined>;
-}
+/**
+ * The two host services the plugin SDK's agent client reads. `vibe ai run`
+ * and `vibe ai sdk` (BOFF-33909) use the same pair, so every `vibe ai`
+ * subcommand reaches the same agent with the same key.
+ */
+export type AgentAccess = Pick<HostServices, "getAgentBaseUrl" | "getConfig">;
 
 export type FetchFn = (
   input: string,
@@ -390,15 +398,16 @@ export type FetchFn = (
   text: () => Promise<string>;
 }>;
 
-/** Key the agent's CLI host hands out for local API calls. */
-const AGENT_API_KEY_CONFIG = "static-api-key";
-
-export function agentBaseUrl(host: AgentAccess | null | undefined): string {
-  const raw =
-    host?.getAgentBaseUrl?.() ??
-    process.env.AGENT_URL ??
-    "http://localhost:3005";
-  return raw.replace(/\/+$/, "");
+/**
+ * The agent the commands talk to: `--agent-url`, then AGENT_BASE_URL,
+ * AGENT_URL or VIBE_AGENT_URL, then the agent the host CLI targets, then
+ * http://localhost:3005 (the plugin SDK's resolveAgentBaseUrl).
+ */
+export function agentBaseUrl(
+  host: AgentAccess | null | undefined,
+  flags: TargetFlags = {},
+): string {
+  return resolveAgentBaseUrl(flags, host ?? undefined);
 }
 
 /**
@@ -408,20 +417,32 @@ export function agentBaseUrl(host: AgentAccess | null | undefined): string {
 export async function callAgent(
   host: AgentAccess | null | undefined,
   path: string,
-  options: { method?: "GET" | "POST"; body?: unknown; fetchFn?: FetchFn } = {},
+  options: {
+    method?: "GET" | "POST";
+    body?: unknown;
+    fetchFn?: FetchFn;
+    agentUrl?: string;
+  } = {},
 ): Promise<
   | { ok: true; status: number; body: unknown }
   | { ok: false; status: number; error: string }
 > {
-  const base = agentBaseUrl(host);
+  const base = agentBaseUrl(host, { agentUrl: options.agentUrl });
   const fetchFn: FetchFn =
     options.fetchFn ?? ((input, init) => fetch(input, init));
   const headers: Record<string, string> = {};
   try {
-    const key = await host?.getConfig?.(AGENT_API_KEY_CONFIG);
+    // The key of the agent at this URL (environment, then the host CLI);
+    // never the local key for a remote agent.
+    const key = await resolveApiKey(host ?? undefined, base);
     if (key) headers["x-agent-api-key"] = key;
-  } catch {
-    // No key available: the agent answers 401 and we report that.
+  } catch (err) {
+    // resolveApiKey refuses to send an environment key to a remote agent.
+    return {
+      ok: false,
+      status: 0,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
   try {

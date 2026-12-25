@@ -192,6 +192,27 @@ describe("vibe ai install", () => {
     expect(h.failed()).toBe(0);
   });
 
+  it("--agent-url sends every subcommand to that agent", async () => {
+    const seen: string[] = [];
+    const h = harness(
+      routes((url) => {
+        seen.push(url);
+        return url.includes("/api/ai/providers")
+          ? { status: 200, body: PROVIDERS }
+          : { status: 200, body: { satisfied: true, installed: ["copilot"] } };
+      }),
+    );
+    await h.run("list", "--plain", "--agent-url", "http://localhost:3999/");
+    await h.run("check", "--agent-url", "http://localhost:3999");
+    await h.run("install", "copilot", "--agent-url", "http://localhost:3999");
+    expect(seen).toEqual([
+      "http://localhost:3999/api/ai/providers?refresh=1",
+      "http://localhost:3999/api/ai/providers?refresh=1",
+      "http://localhost:3999/api/plugins/prereqs/install",
+    ]);
+    expect(h.failed()).toBe(0);
+  });
+
   it("prints the plugin's errors and sudo steps when not satisfied", async () => {
     const h = harness(
       routes(() => ({

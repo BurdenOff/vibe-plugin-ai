@@ -15,6 +15,7 @@ import {
   pickOutputMode,
   runMultimode,
 } from "@vibecontrols/plugin-sdk";
+import type { TargetFlags } from "@vibecontrols/plugin-sdk/agent-client";
 import { interactiveTable, type TableRow } from "../utils/interactive.js";
 import {
   AI_TOOL_CATALOG,
@@ -54,10 +55,12 @@ export interface AiToolCommandDeps {
 export async function collectToolListing(
   deps: AiToolCommandDeps,
   cwd: string,
+  flags: TargetFlags = {},
 ): Promise<ToolListing> {
   const host = deps.host();
-  const agentUrl = agentBaseUrl(host);
+  const agentUrl = agentBaseUrl(host, flags);
   const res = await callAgent(host, "/api/ai/providers?refresh=1", {
+    agentUrl,
     ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
   });
   if (!res.ok) {
@@ -164,11 +167,20 @@ export function registerAiToolCommands(
     .option("--cwd <dir>", "Project directory to check configs", process.cwd())
     .option("--json", "Emit JSON")
     .option("--plain", "Force plain text output")
+    .option(
+      "--agent-url <url>",
+      "Agent to ask (default: the agent this CLI targets; `vibe list` shows the ports)",
+    )
     .action(
-      async (options: { cwd: string; json?: boolean; plain?: boolean }) => {
+      async (
+        options: TargetFlags & { cwd: string; json?: boolean; plain?: boolean },
+      ) => {
         await runMultimode<ToolListing>({
           mode: pickOutputMode(options),
-          fetchData: () => collectToolListing(deps, options.cwd),
+          fetchData: () =>
+            collectToolListing(deps, options.cwd, {
+              agentUrl: options.agentUrl,
+            }),
           plain: (listing) => out(formatToolRowsPlain(listing.rows, listing)),
           interactive: async (listing) => {
             const rows: TableRow[] = listing.rows.map((row) => ({
@@ -201,57 +213,65 @@ export function registerAiToolCommands(
     .description("Check which AI providers are ready to use")
     .option("--json", "Emit JSON")
     .option("--plain", "Force plain text output")
-    .action(async (options: { json?: boolean; plain?: boolean }) => {
-      const listing = await collectToolListing(deps, process.cwd());
-      const providers = listing.rows.filter((r) => r.pluginInstalled);
-      const ok = listing.reachable && providers.some((r) => r.ready === true);
-      if (
-        maybePrintJson(options, {
-          ok,
-          agentUrl: listing.agentUrl,
-          agentReachable: listing.reachable,
-          ...(listing.error ? { agentError: listing.error } : {}),
-          checks: providers.map((r) => ({
-            name: r.name,
-            displayName: r.displayName,
-            installed: r.installed,
-            ready: r.ready,
-            ok: r.ready === true,
-            version: r.version || null,
-            message: r.statusMessage,
-            nextStep: r.ready === true ? null : r.nextStep,
-          })),
-        })
-      ) {
+    .option(
+      "--agent-url <url>",
+      "Agent to ask (default: the agent this CLI targets; `vibe list` shows the ports)",
+    )
+    .action(
+      async (options: TargetFlags & { json?: boolean; plain?: boolean }) => {
+        const listing = await collectToolListing(deps, process.cwd(), {
+          agentUrl: options.agentUrl,
+        });
+        const providers = listing.rows.filter((r) => r.pluginInstalled);
+        const ok = listing.reachable && providers.some((r) => r.ready === true);
+        if (
+          maybePrintJson(options, {
+            ok,
+            agentUrl: listing.agentUrl,
+            agentReachable: listing.reachable,
+            ...(listing.error ? { agentError: listing.error } : {}),
+            checks: providers.map((r) => ({
+              name: r.name,
+              displayName: r.displayName,
+              installed: r.installed,
+              ready: r.ready,
+              ok: r.ready === true,
+              version: r.version || null,
+              message: r.statusMessage,
+              nextStep: r.ready === true ? null : r.nextStep,
+            })),
+          })
+        ) {
+          if (!ok) fail();
+          return;
+        }
+        if (!listing.reachable) {
+          err(
+            `Agent not reachable at ${listing.agentUrl}${listing.error ? ` (${listing.error})` : ""}. Start it with \`vibe start\`, then run \`vibe ai check\` again.`,
+          );
+          fail();
+          return;
+        }
+        if (providers.length === 0) {
+          err(
+            "No AI provider plugin is installed. Add one, e.g. `vibe plugin install @vibecontrols/vibe-plugin-ai-claude`.",
+          );
+          fail();
+          return;
+        }
+        out("AI provider check");
+        out("");
+        for (const r of providers) {
+          const mark = r.ready === true ? "[ok]" : "[--]";
+          out(
+            `${mark} ${r.displayName.padEnd(22)} ${r.ready === true ? r.version || "ready" : (r.statusMessage ?? "not ready")}`,
+          );
+          if (r.ready !== true && r.nextStep) out(`     Next: ${r.nextStep}`);
+        }
+        out("");
         if (!ok) fail();
-        return;
-      }
-      if (!listing.reachable) {
-        err(
-          `Agent not reachable at ${listing.agentUrl}${listing.error ? ` (${listing.error})` : ""}. Start it with \`vibe start\`, then run \`vibe ai check\` again.`,
-        );
-        fail();
-        return;
-      }
-      if (providers.length === 0) {
-        err(
-          "No AI provider plugin is installed. Add one, e.g. `vibe plugin install @vibecontrols/vibe-plugin-ai-claude`.",
-        );
-        fail();
-        return;
-      }
-      out("AI provider check");
-      out("");
-      for (const r of providers) {
-        const mark = r.ready === true ? "[ok]" : "[--]";
-        out(
-          `${mark} ${r.displayName.padEnd(22)} ${r.ready === true ? r.version || "ready" : (r.statusMessage ?? "not ready")}`,
-        );
-        if (r.ready !== true && r.nextStep) out(`     Next: ${r.nextStep}`);
-      }
-      out("");
-      if (!ok) fail();
-    });
+      },
+    );
 
   // ── vibe ai install <provider> ────────────────────────────────────
   aiCmd
@@ -261,11 +281,17 @@ export function registerAiToolCommands(
     )
     .argument("<provider>", `Provider name (${knownNames()})`)
     .option("--json", "Emit JSON result")
-    .action(async (name: string, options: { json?: boolean }) => {
+    .option(
+      "--agent-url <url>",
+      "Agent to ask (default: the agent this CLI targets; `vibe list` shows the ports)",
+    )
+    .action(async (name: string, options: TargetFlags & { json?: boolean }) => {
       const info = findCatalogTool(name);
       const providerName = info?.name ?? name.trim().toLowerCase();
       const host = deps.host();
+      const agentUrl = agentBaseUrl(host, { agentUrl: options.agentUrl });
       const res = await callAgent(host, "/api/plugins/prereqs/install", {
+        agentUrl,
         method: "POST",
         // The AI provider CLIs install into the user's own folders, and
         // the agent's prereq route does not run sudo commands, so there is
@@ -280,7 +306,7 @@ export function registerAiToolCommands(
               ? `The ${info.displayName} provider plugin is not installed in this agent. Add it with \`vibe plugin install ${info.packageName}\`, then run this again.`
               : `Unknown provider '${name}'. Known providers: ${knownNames()}.`
             : res.status === 0
-              ? `Agent not reachable at ${agentBaseUrl(host)} (${res.error}). Start it with \`vibe start\`${info ? `, or install by hand: ${info.installHint}` : ""}.`
+              ? `Agent not reachable at ${agentUrl} (${res.error}). Start it with \`vibe start\`${info ? `, or install by hand: ${info.installHint}` : ""}.`
               : `The agent could not install ${providerName}: ${res.error}`;
         if (
           maybePrintJson(options, {

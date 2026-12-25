@@ -228,12 +228,63 @@ describe("callAgent", () => {
     expect(rNet).toEqual({ ok: false, status: 0, error: "ECONNREFUSED" });
   });
 
+  it("prefers --agent-url and the key of the agent at that URL", async () => {
+    const seen: Array<{ url: string; init?: Parameters<FetchFn>[1] }> = [];
+    const asked: string[] = [];
+    const res = await callAgent(
+      {
+        getAgentBaseUrl: () => "http://localhost:3005",
+        getConfig: async (key) => {
+          asked.push(key);
+          return key === "static-api-key:http://localhost:3999"
+            ? "second"
+            : "first";
+        },
+      },
+      "/api/ai/providers",
+      { agentUrl: "http://localhost:3999/", fetchFn: fakeFetch(200, {}, seen) },
+    );
+    expect(res.ok).toBe(true);
+    expect(seen[0]?.url).toBe("http://localhost:3999/api/ai/providers");
+    expect(seen[0]?.init?.headers?.["x-agent-api-key"]).toBe("second");
+    expect(asked[0]).toBe("static-api-key:http://localhost:3999");
+  });
+
+  it("never sends the local key to a remote agent", async () => {
+    const seen: Array<{ url: string; init?: Parameters<FetchFn>[1] }> = [];
+    await callAgent({ getConfig: async () => "local-key" }, "/x", {
+      agentUrl: "https://agent.example.com",
+      fetchFn: fakeFetch(200, {}, seen),
+    });
+    expect(seen[0]?.init?.headers?.["x-agent-api-key"]).toBeUndefined();
+
+    const saved = process.env.AGENT_API_KEY;
+    process.env.AGENT_API_KEY = "env-key";
+    try {
+      const refused = await callAgent(null, "/x", {
+        agentUrl: "https://agent.example.com",
+        fetchFn: fakeFetch(200, {}),
+      });
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) {
+        expect(refused.status).toBe(0);
+        expect(refused.error).toContain("VIBECONTROLS_SEND_API_KEY_TO_REMOTE");
+      }
+    } finally {
+      if (saved === undefined) delete process.env.AGENT_API_KEY;
+      else process.env.AGENT_API_KEY = saved;
+    }
+  });
+
   it("defaults the base URL to AGENT_URL or localhost", () => {
     const saved = process.env.AGENT_URL;
     process.env.AGENT_URL = "http://h:1/";
     expect(agentBaseUrl(null)).toBe("http://h:1");
     delete process.env.AGENT_URL;
     expect(agentBaseUrl(undefined)).toBe("http://localhost:3005");
+    expect(agentBaseUrl(null, { agentUrl: "http://localhost:4000/" })).toBe(
+      "http://localhost:4000",
+    );
     if (saved !== undefined) process.env.AGENT_URL = saved;
   });
 });
