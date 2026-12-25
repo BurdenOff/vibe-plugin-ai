@@ -17,16 +17,33 @@ import {
   type PermissionAwareProvider,
   type RemoteGateHostServices,
 } from "./permission-guard.js";
+import type { FileDatabase } from "../db/files.js";
+import {
+  resolveAttachmentContexts,
+  sanitizeClientContexts,
+} from "../services/attachments.js";
+import {
+  applySessionMcpSelection,
+  providerSessionConfig,
+} from "../services/session-mcp.js";
+import {
+  trackActivity,
+  type ActivityReporter,
+} from "../services/activity-events.js";
 
 export interface StreamRouteDeps {
   sessionDb: SessionDatabase;
   logDb: LogDatabase;
+  fileDb?: FileDatabase;
   getAIProvider: (agentType: string) => unknown | undefined;
   hostServices?: RemoteGateHostServices | null;
+  /** Reports task.started / completed / failed to the workspace. */
+  activity?: ActivityReporter;
 }
 
 export function createStreamRoutes(deps: StreamRouteDeps) {
-  const { sessionDb, logDb, getAIProvider, hostServices } = deps;
+  const { sessionDb, logDb, fileDb, getAIProvider, hostServices, activity } =
+    deps;
 
   return (
     new Elysia()
@@ -66,6 +83,21 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
             set.status = 500;
             return { error: `Provider '${session.agentType}' not available` };
           }
+
+          // Files attached to this message (BOFF-25851).
+          const attachments = resolveAttachmentContexts(
+            fileDb,
+            params.id,
+            body.attachmentIds,
+          );
+          if (!attachments.ok) {
+            set.status = 400;
+            return { error: attachments.error, missing: attachments.missing };
+          }
+          const messageContexts: unknown[] = [
+            ...sanitizeClientContexts(body.contexts),
+            ...attachments.contexts,
+          ];
 
           // Enforce autonomy/permission-mode invariants on streaming path too (BOFF-25846).
           const storedPermissionMode = (
@@ -120,12 +152,32 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
             tokenCount: body.prompt.length,
           });
 
+          // MCP servers chosen for this session (BOFF-25852).
+          const createConfig = providerSessionConfig(
+            provider,
+            session.config as Record<string, unknown> | undefined,
+          );
+          await applySessionMcpSelection(
+            provider,
+            params.id,
+            session.config as Record<string, unknown> | undefined,
+          );
+
+          const finishActivity = trackActivity(activity, {
+            agentType: session.agentType,
+            sessionId: params.id,
+            sessionName: session.name,
+            origin: "stream",
+            model: (session.config as Record<string, unknown> | undefined)
+              ?.model as string | undefined,
+          });
+
           // Helper: ensure provider session exists
           const ensureProviderSession = async () => {
             if (provider.createSession) {
               try {
                 await provider.createSession({
-                  ...session.config,
+                  ...createConfig,
                   name: session.name,
                   agentType: session.agentType,
                   providerConfig: {
@@ -147,7 +199,7 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
             const streamPrompt = provider.streamPrompt.bind(provider);
             const sessionId = params.id;
             const prompt = body.prompt;
-            const contexts = body.contexts;
+            const contexts = messageContexts;
 
             set.headers["content-type"] = "text/event-stream";
             set.headers["cache-control"] = "no-cache";
@@ -205,7 +257,9 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
                   });
 
                   sendEvent("done", { content: fullContent });
+                  finishActivity({ response: {} });
                 } catch (err) {
+                  finishActivity({ error: err });
                   sessionDb.update(sessionId, { status: "error" });
 
                   const errorMessage =
@@ -237,7 +291,7 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
                 response = await provider.sendPrompt(
                   params.id,
                   body.prompt,
-                  body.contexts,
+                  messageContexts,
                 );
               } catch (firstErr) {
                 const errMsg =
@@ -250,7 +304,7 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
                   response = await provider.sendPrompt(
                     params.id,
                     body.prompt,
-                    body.contexts,
+                    messageContexts,
                   );
                 } else {
                   throw firstErr;
@@ -258,6 +312,7 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
               }
 
               sessionDb.update(params.id, { status: "active" });
+              finishActivity({ response });
 
               const resp = response as Record<string, unknown>;
               const content =
@@ -295,6 +350,7 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
                 },
               });
             } catch (err) {
+              finishActivity({ error: err });
               sessionDb.update(params.id, { status: "error" });
 
               logDb.append({
@@ -311,9 +367,11 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
             }
           }
 
+          const noMethodError = `Provider '${session.agentType}' has no sendPrompt or streamPrompt`;
+          finishActivity({ error: new Error(noMethodError) });
           set.status = 500;
           return {
-            error: `Provider '${session.agentType}' has no sendPrompt or streamPrompt`,
+            error: noMethodError,
           };
         },
         {
@@ -321,6 +379,11 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
           body: t.Object({
             prompt: t.String({ minLength: 1 }),
             contexts: t.Optional(t.Array(t.Unknown())),
+            attachmentIds: t.Optional(
+              t.Array(t.String({ minLength: 1, maxLength: 128 }), {
+                maxItems: 20,
+              }),
+            ),
           }),
         },
       )

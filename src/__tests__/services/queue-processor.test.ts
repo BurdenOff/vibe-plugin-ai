@@ -12,6 +12,7 @@ import { DispatchedPromptDatabase } from "../../db/dispatched-prompts.js";
 import { SessionDatabase } from "../../db/sessions.js";
 import { LogDatabase } from "../../db/logs.js";
 import { QueueProcessor } from "../../services/queue-processor.js";
+import type { ActivityReporter } from "../../services/activity-events.js";
 import { createMockStorage } from "../helpers/mock-storage.js";
 
 async function setup() {
@@ -143,5 +144,123 @@ describe("QueueProcessor", () => {
       await new Promise((r) => setTimeout(r, 10));
     }
     expect(sendPrompt).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("QueueProcessor recovery and activity (BOFF-25857, BOFF-25859)", () => {
+  async function waitFor(check: () => boolean, ms = 500): Promise<void> {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline && !check()) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  }
+
+  it("recreates a provider session lost in a restart and reports both events", async () => {
+    const storage = createMockStorage();
+    const queueDb = new QueueDatabase(storage);
+    const dispatchDb = new DispatchedPromptDatabase(storage);
+    const sessionDb = new SessionDatabase(storage);
+    const logDb = new LogDatabase(storage);
+    const session = await sessionDb.create({ name: "Q", agentType: "claude" });
+    const dispatch = dispatchDb.create({ sessionId: session.id, content: "x" });
+
+    let known = false;
+    const createSession = mock(async () => {
+      known = true;
+      return {};
+    });
+    const sendPrompt = mock(async () => {
+      if (!known) throw new Error(`Session ${session.id} not found`);
+      return { content: "ok", model: "m", inputTokens: 1, outputTokens: 2 };
+    });
+    const reported: string[] = [];
+    const activity = {
+      report: async (event: { eventType: string }) => {
+        reported.push(event.eventType);
+        return "evt-1";
+      },
+      finish: async (
+        _started: Promise<string | null>,
+        event: { eventType: string },
+      ) => {
+        reported.push(event.eventType);
+        return "evt-2";
+      },
+    };
+    const processor = new QueueProcessor({
+      queueDb,
+      dispatchDb,
+      sessionDb,
+      logDb,
+      getAIProvider: () => ({ sendPrompt, createSession }),
+      activity: activity as unknown as ActivityReporter,
+    });
+    processor.start(60_000);
+    try {
+      const item = queueDb.enqueue({
+        dispatchedPromptId: dispatch.id,
+        sessionId: session.id,
+      });
+      await waitFor(() => queueDb.getById(item.id)?.status === "completed");
+      expect(queueDb.getById(item.id)?.status).toBe("completed");
+      expect(createSession).toHaveBeenCalledTimes(1);
+      expect(sendPrompt).toHaveBeenCalledTimes(2);
+      expect(dispatchDb.getById(dispatch.id)?.result).toMatchObject({
+        model: "m",
+      });
+      await waitFor(() => reported.length === 2);
+      expect(reported).toEqual(["task.started", "task.completed"]);
+    } finally {
+      processor.stop();
+    }
+  });
+
+  it("marks the item failed after its last attempt and reports task.failed", async () => {
+    const storage = createMockStorage();
+    const queueDb = new QueueDatabase(storage);
+    const dispatchDb = new DispatchedPromptDatabase(storage);
+    const sessionDb = new SessionDatabase(storage);
+    const logDb = new LogDatabase(storage);
+    const session = await sessionDb.create({ name: "Q", agentType: "claude" });
+    const dispatch = dispatchDb.create({ sessionId: session.id, content: "x" });
+    const reported: string[] = [];
+    const processor = new QueueProcessor({
+      queueDb,
+      dispatchDb,
+      sessionDb,
+      logDb,
+      getAIProvider: () => ({
+        sendPrompt: async () => {
+          throw new Error("unknown model");
+        },
+      }),
+      activity: {
+        report: async (event: { eventType: string }) => {
+          reported.push(event.eventType);
+          return "evt-1";
+        },
+        finish: async (
+          _started: Promise<string | null>,
+          event: { eventType: string },
+        ) => {
+          reported.push(event.eventType);
+          return "evt-2";
+        },
+      } as unknown as ActivityReporter,
+    });
+    processor.start(60_000);
+    try {
+      const item = queueDb.enqueue({
+        dispatchedPromptId: dispatch.id,
+        sessionId: session.id,
+        maxAttempts: 1,
+      });
+      await waitFor(() => queueDb.getById(item.id)?.status === "failed");
+      expect(queueDb.getById(item.id)?.lastError).toBe("unknown model");
+      await waitFor(() => reported.length === 2);
+      expect(reported).toEqual(["task.started", "task.failed"]);
+    } finally {
+      processor.stop();
+    }
   });
 });

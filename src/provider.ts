@@ -231,6 +231,12 @@ export interface AIProviderCapabilities {
   toolUse: boolean;
   /** Supports MCP server integration */
   mcpSupport: boolean;
+  /**
+   * Execution modes in which per-session MCP selection is enforced
+   * (BOFF-25852). `mcpSupport` reflects the current mode only; clients use
+   * this to decide whether to offer the selector for a session's mode.
+   */
+  mcpSupportedModes?: ProviderMode[];
   /** Supports voice mode */
   voiceMode: boolean;
   /** Supports cancelling in-progress requests */

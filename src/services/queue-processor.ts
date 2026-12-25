@@ -19,6 +19,11 @@ import type { QueueDatabase } from "../db/queue.js";
 import type { DispatchedPromptDatabase } from "../db/dispatched-prompts.js";
 import type { SessionDatabase } from "../db/sessions.js";
 import type { LogDatabase } from "../db/logs.js";
+import {
+  applySessionMcpSelection,
+  providerSessionConfig,
+} from "./session-mcp.js";
+import { trackActivity, type ActivityReporter } from "./activity-events.js";
 
 const SAFETY_INTERVAL_MS = 60_000;
 
@@ -28,6 +33,8 @@ export interface QueueProcessorDeps {
   sessionDb: SessionDatabase;
   logDb: LogDatabase;
   getAIProvider: (agentType: string) => unknown | undefined;
+  /** Reports task.started / completed / failed to the workspace. */
+  activity?: ActivityReporter;
   logger?: {
     info?: (
       source: string,
@@ -185,6 +192,7 @@ export class QueueProcessor {
             prompt: string,
             context?: unknown[],
           ) => Promise<unknown>;
+          createSession?: (config: Record<string, unknown>) => Promise<unknown>;
         }
       | undefined;
 
@@ -207,8 +215,42 @@ export class QueueProcessor {
       content: dispatch.content,
     });
 
+    const sessionConfig = session.config as Record<string, unknown> | undefined;
+    const createConfig = providerSessionConfig(provider, sessionConfig);
+    await applySessionMcpSelection(provider, session.id, sessionConfig);
+    const finishActivity = trackActivity(this.deps.activity, {
+      agentType: session.agentType,
+      sessionId: session.id,
+      sessionName: session.name,
+      origin: "queue",
+      queueItemId,
+      model: sessionConfig?.["model"] as string | undefined,
+    });
+
     try {
-      const response = await provider.sendPrompt(session.id, dispatch.content);
+      let response: unknown;
+      try {
+        response = await provider.sendPrompt(session.id, dispatch.content);
+      } catch (firstErr) {
+        // The provider forgets its sessions when the agent restarts (an
+        // overnight queue often outlives a restart): recreate and retry once.
+        const msg = firstErr instanceof Error ? firstErr.message : "";
+        if (/not found/i.test(msg) && provider.createSession) {
+          await provider.createSession({
+            ...createConfig,
+            name: session.name,
+            agentType: session.agentType,
+            providerConfig: {
+              ...((session.config?.providerConfig as Record<string, unknown>) ||
+                {}),
+              sessionId: session.id,
+            },
+          });
+          response = await provider.sendPrompt(session.id, dispatch.content);
+        } else {
+          throw firstErr;
+        }
+      }
 
       // Log output
       const resp = response as Record<string, unknown>;
@@ -231,12 +273,14 @@ export class QueueProcessor {
       });
       this.deps.sessionDb.update(session.id, { status: "active" });
       this.deps.queueDb.markCompleted(queueItemId);
+      finishActivity({ response });
 
       this.deps.logger?.info?.(
         "queue-processor",
         `Completed: ${dispatch.id} → session ${session.id}`,
       );
     } catch (err) {
+      finishActivity({ error: err });
       const errorMsg =
         err instanceof Error ? err.message : "Unknown dispatch error";
 

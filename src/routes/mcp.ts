@@ -48,13 +48,22 @@ function extractEnvKeys(env: unknown): string[] | undefined {
   return keys.length > 0 ? keys : undefined;
 }
 
-function loadMcpConfig(): PublicMcpServerConfig[] {
-  const configPaths = [
+type RawMcpServer = NonNullable<McpConfigFile["mcpServers"]>[string];
+
+/** Paths searched for the agent's MCP server list, first match wins. */
+export function mcpConfigPaths(): string[] {
+  return [
     join(getDataDir(), "mcp-config.json"),
     join(os.homedir(), ".config", "mcp", "config.json"),
   ];
+}
 
-  for (const configPath of configPaths) {
+/**
+ * Read the agent's MCP server definitions, including `env`. Server side
+ * only: never return the result to a client (use `loadMcpConfig`).
+ */
+export function loadRawMcpServers(): Record<string, RawMcpServer> {
+  for (const configPath of mcpConfigPaths()) {
     try {
       const text = readFileSync(configPath, "utf-8");
       if (!text) continue;
@@ -62,31 +71,69 @@ function loadMcpConfig(): PublicMcpServerConfig[] {
       const config = JSON.parse(text) as McpConfigFile;
       if (!config.mcpServers || typeof config.mcpServers !== "object") continue;
 
-      return Object.entries(config.mcpServers).flatMap(([name, server]) => {
-        if (!server || typeof server !== "object") return [];
-        const envKeys = extractEnvKeys(server.env);
-        return [
-          {
-            id: name,
-            name,
-            ...(server.command !== undefined
-              ? { command: server.command }
-              : {}),
-            ...(server.args !== undefined ? { args: server.args } : {}),
-            ...(envKeys ? { envKeys } : {}),
-            ...(server.url !== undefined ? { url: server.url } : {}),
-            ...(server.transport !== undefined
-              ? { transport: server.transport }
-              : {}),
-          },
-        ];
-      });
+      const servers: Record<string, RawMcpServer> = {};
+      for (const [name, server] of Object.entries(config.mcpServers)) {
+        if (!server || typeof server !== "object") continue;
+        servers[name] = server;
+      }
+      return servers;
     } catch {
       continue;
     }
   }
+  return {};
+}
 
-  return [];
+function loadMcpConfig(): PublicMcpServerConfig[] {
+  return Object.entries(loadRawMcpServers()).map(([name, server]) => {
+    const envKeys = extractEnvKeys(server.env);
+    return {
+      id: name,
+      name,
+      ...(server.command !== undefined ? { command: server.command } : {}),
+      ...(server.args !== undefined ? { args: server.args } : {}),
+      ...(envKeys ? { envKeys } : {}),
+      ...(server.url !== undefined ? { url: server.url } : {}),
+      ...(server.transport !== undefined
+        ? { transport: server.transport }
+        : {}),
+    };
+  });
+}
+
+/**
+ * MCP configuration handed to providers that declare `mcpSupport`.
+ * Shape matches the `--mcp-config` file Claude Code reads.
+ */
+export interface SessionMcpConfig {
+  mcpServers: Record<string, RawMcpServer>;
+}
+
+/**
+ * Resolve a session's stored MCP selection into the server definitions a
+ * provider should start. Returns `undefined` when the session never saved
+ * a selection, so the provider keeps its own default configuration. An
+ * empty selection resolves to an empty server map: the session may use no
+ * MCP server at all. Servers removed from the agent config since the
+ * selection was saved are skipped.
+ */
+export function resolveSessionMcpConfig(
+  sessionConfig: Record<string, unknown> | undefined,
+): SessionMcpConfig | undefined {
+  const selection = sessionConfig?.["mcpServers"];
+  if (!Array.isArray(selection)) return undefined;
+  const raw = loadRawMcpServers();
+  const mcpServers: Record<string, RawMcpServer> = {};
+  for (const entry of selection) {
+    const id =
+      entry && typeof entry === "object"
+        ? (entry as { serverId?: unknown }).serverId
+        : undefined;
+    if (typeof id === "string" && raw[id]) {
+      mcpServers[id] = raw[id];
+    }
+  }
+  return { mcpServers };
 }
 
 export function createMcpRoutes(deps: McpRouteDeps) {
@@ -123,7 +170,8 @@ export function createMcpRoutes(deps: McpRouteDeps) {
       // ── GET /mcp/servers — List available MCP servers ────────────────
       .get("/mcp/servers", () => {
         const servers = loadMcpConfig();
-        return { servers };
+        // Where to add servers when the list is empty (first path searched).
+        return { servers, configPath: mcpConfigPaths()[0] };
       })
 
       // ── POST /sessions/:id/mcp — Attach MCP server(s) to session ────
@@ -188,6 +236,55 @@ export function createMcpRoutes(deps: McpRouteDeps) {
         },
       )
 
+      // ── POST /sessions/:id/mcp/selection — Replace the selection ─────
+      // Sets exactly which configured servers the session may use. An
+      // empty list means "no MCP servers". POST (not PUT) because the web
+      // app reaches the agent through a GET/POST-only proxy.
+      .post(
+        "/sessions/:id/mcp/selection",
+        ({ params, body, set }) => {
+          const session = sessionDb.getById(params.id);
+          if (!session) {
+            set.status = 404;
+            return { error: "Session not found" };
+          }
+
+          const availableIds = new Set(loadMcpConfig().map((s) => s.id));
+          const requested = [...new Set(body.serverIds)];
+          const notFound = requested.filter((id) => !availableIds.has(id));
+          if (notFound.length > 0) {
+            set.status = 400;
+            return {
+              error: `MCP servers not found on this agent: ${notFound.join(", ")}`,
+              notFound,
+            };
+          }
+
+          const previous = new Map(
+            getSessionMcpServers(params.id).map((s) => [s.serverId, s]),
+          );
+          const now = new Date().toISOString();
+          const servers = requested.map(
+            (sid) =>
+              previous.get(sid) ?? {
+                serverId: sid,
+                name: sid,
+                attachedAt: now,
+              },
+          );
+          setSessionMcpServers(params.id, servers);
+          return { servers };
+        },
+        {
+          params: t.Object({ id: t.String() }),
+          body: t.Object({
+            serverIds: t.Array(t.String({ minLength: 1, maxLength: 256 }), {
+              maxItems: 100,
+            }),
+          }),
+        },
+      )
+
       // ── GET /sessions/:id/mcp — List MCP servers attached to session ─
       .get(
         "/sessions/:id/mcp",
@@ -199,7 +296,8 @@ export function createMcpRoutes(deps: McpRouteDeps) {
           }
 
           const servers = getSessionMcpServers(params.id);
-          return { servers };
+          const selected = Array.isArray(session.config?.mcpServers);
+          return { servers, selected };
         },
         { params: t.Object({ id: t.String() }) },
       )
