@@ -41,10 +41,13 @@ describe("callAgent", () => {
       return new Response("[]");
     }) as typeof fetch;
     await callAgent({ agentUrl: "http://127.0.0.1:3205/" }, "/api/ai/sessions");
+    delete process.env.AGENT_URL;
+    await callAgent(undefined, "/health");
     process.env.AGENT_URL = "http://127.0.0.1:3300";
     await callAgent(undefined, "/api/ai/providers");
     expect(urls).toEqual([
       "http://127.0.0.1:3205/api/ai/sessions",
+      "http://localhost:3005/health",
       "http://127.0.0.1:3300/api/ai/providers",
     ]);
   });
