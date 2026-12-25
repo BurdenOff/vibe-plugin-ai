@@ -185,7 +185,8 @@ Worktrees live under `<agent data dir>/lanes/<repo>-<hash>/<lane>`, never
 inside your repository. Git always runs without a shell. Limits per agent:
 `VIBE_AI_MAX_LANES` open lanes (default 8) and `VIBE_AI_LANES_MIN_FREE_MB`
 free disk (default 2048). Creating, finishing and refusing lanes is written
-to the agent's audit log (`ai.lane.*` events). When the agent starts it
+to the agent's audit log as `ai.lane.*` events; list them with
+`vibe audit list --event 'ai.lane.*'`. When the agent starts it
 marks lanes whose folder was deleted as missing and registers worktrees it
 finds under the lanes folder without a record, so nothing is lost track of.
 
