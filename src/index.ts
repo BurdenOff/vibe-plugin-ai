@@ -36,6 +36,7 @@ import { createModelRoutes } from "./routes/models.js";
 import { createCancelRoutes } from "./routes/cancel.js";
 import { createMcpRoutes } from "./routes/mcp.js";
 import { ActivityReporter } from "./services/activity-events.js";
+import { ProviderPauses } from "./services/provider-limits.js";
 import { createSearchRoutes } from "./routes/search.js";
 import { createExportRoutes } from "./routes/export.js";
 import { createRunRoutes } from "./routes/run.js";
@@ -456,6 +457,9 @@ export const createPlugin: VibePluginFactory = (
   let laneDb: LaneDatabase | null = null;
   let laneService: LaneService | null = null;
   let queueProcessor: QueueProcessor | null = null;
+  // Providers whose usage limit is used up (BOFF-23759), shared by the
+  // queue processor and the queue routes of this profile.
+  const providerPauses = new ProviderPauses();
   let hostServicesRef: HostServices | null = null;
   // AI tool activity events (BOFF-25859). Reads the host lazily so it
   // follows hostServicesRef through restarts.
@@ -907,6 +911,7 @@ export const createPlugin: VibePluginFactory = (
           queueDb: getQueueDb(),
           dispatchDb: getDispatchDb(),
           sessionDb: getSessionDb(),
+          pauses: providerPauses,
         }),
         createStatsRoutes(getSessionDb(), getLogDb()),
         createApiDescriptorRoutes(),
@@ -938,6 +943,7 @@ export const createPlugin: VibePluginFactory = (
         logDb: getLogDb(),
         getAIProvider,
         activity,
+        pauses: providerPauses,
         logger: hostServices?.logger,
       });
       // Event-driven now — `start()` defaults to a 60s safety drain.

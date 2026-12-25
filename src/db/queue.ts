@@ -25,8 +25,25 @@ export interface QueueItem {
   attempts: number;
   maxAttempts: number;
   lastError: string | null;
+  /**
+   * Set while the item waits for a provider usage limit to reset
+   * (BOFF-23759). Records written before this field existed have none.
+   */
+  limitWait?: QueueLimitWait | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Why and until when a queue item is parked behind a usage limit. */
+export interface QueueLimitWait {
+  /** The agent type whose limit was hit (e.g. "claude", "codex"). */
+  provider: string;
+  /** When the item runs again (ISO time). */
+  until: string;
+  /** The provider's limit message, shortened. */
+  message: string;
+  /** How many times this item has hit the limit. */
+  waits: number;
 }
 
 export interface EnqueueInput {
@@ -108,8 +125,12 @@ export class QueueDatabase {
     });
   }
 
-  /** Get next batch of items ready for processing */
-  getReady(limit?: number): QueueItem[] {
+  /**
+   * Get next batch of items ready for processing. `skip` leaves out items
+   * that must wait (e.g. their provider's usage limit is used up) before
+   * the batch is cut, so they cannot starve the rest of the queue.
+   */
+  getReady(limit?: number, skip?: (item: QueueItem) => boolean): QueueItem[] {
     const now = new Date().toISOString();
     return this.store
       .all()
@@ -117,7 +138,8 @@ export class QueueDatabase {
         (r) =>
           r.status === "pending" &&
           (r.scheduledAt === null || r.scheduledAt <= now) &&
-          r.attempts < r.maxAttempts,
+          r.attempts < r.maxAttempts &&
+          !skip?.(r),
       )
       .sort(
         (a, b) =>
@@ -144,6 +166,7 @@ export class QueueDatabase {
     this.store.put({
       ...existing,
       status: "completed",
+      limitWait: null,
       updatedAt: new Date().toISOString(),
     });
     return true;
@@ -157,6 +180,65 @@ export class QueueDatabase {
     this.store.put({
       ...existing,
       status: newStatus,
+      lastError: error,
+      updatedAt: new Date().toISOString(),
+    });
+    return true;
+  }
+
+  /**
+   * Park a processing item behind a provider usage limit: it goes back to
+   * pending, scheduled for `until`, and the attempt it just used is given
+   * back, because a limit is not a failure of the prompt.
+   */
+  parkForLimit(
+    id: string,
+    wait: Omit<QueueLimitWait, "waits">,
+  ): QueueItem | null {
+    const existing = this.store.get(id);
+    if (!existing || existing.status !== "processing") return null;
+    const rec: QueueItem = {
+      ...existing,
+      status: "pending",
+      attempts: Math.max(0, existing.attempts - 1),
+      scheduledAt: wait.until,
+      lastError: wait.message,
+      limitWait: { ...wait, waits: (existing.limitWait?.waits ?? 0) + 1 },
+      updatedAt: new Date().toISOString(),
+    };
+    this.store.put(rec);
+    return rec;
+  }
+
+  /**
+   * Run now the pending items parked behind `provider`'s usage limit (a
+   * person chose to resume early). Returns how many were released.
+   */
+  releaseLimitWaits(provider: string): number {
+    let released = 0;
+    for (const item of this.store.all()) {
+      if (item.status !== "pending" || item.limitWait?.provider !== provider) {
+        continue;
+      }
+      const rec: QueueItem = {
+        ...item,
+        scheduledAt: null,
+        updatedAt: new Date().toISOString(),
+      };
+      this.store.put(rec);
+      this.emitter.emit("enqueued", rec);
+      released += 1;
+    }
+    return released;
+  }
+
+  /** Fail an item outright, whatever attempts it has left. */
+  failNow(id: string, error: string): boolean {
+    const existing = this.store.get(id);
+    if (!existing) return false;
+    this.store.put({
+      ...existing,
+      status: "failed",
       lastError: error,
       updatedAt: new Date().toISOString(),
     });
@@ -198,6 +280,7 @@ export class QueueDatabase {
       status: "pending",
       attempts: 0,
       lastError: null,
+      limitWait: null,
       scheduledAt,
       updatedAt: new Date().toISOString(),
     };

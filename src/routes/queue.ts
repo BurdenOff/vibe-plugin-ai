@@ -17,6 +17,7 @@ import type {
   DispatchedPromptRecord,
 } from "../db/dispatched-prompts.js";
 import type { SessionDatabase } from "../db/sessions.js";
+import type { ProviderPauses } from "../services/provider-limits.js";
 
 const QUEUE_STATUSES: readonly QueueStatus[] = [
   "pending",
@@ -80,6 +81,8 @@ export interface QueueRouteDeps {
   queueDb: QueueDatabase;
   dispatchDb?: DispatchedPromptDatabase;
   sessionDb?: SessionDatabase;
+  /** Providers paused by a usage limit (BOFF-23759). */
+  pauses?: ProviderPauses;
 }
 
 export function createQueueRoutes(
@@ -87,7 +90,7 @@ export function createQueueRoutes(
 ) {
   const deps: QueueRouteDeps =
     "queueDb" in depsOrQueueDb ? depsOrQueueDb : { queueDb: depsOrQueueDb };
-  const { queueDb, dispatchDb, sessionDb } = deps;
+  const { queueDb, dispatchDb, sessionDb, pauses } = deps;
 
   const withDetails = (item: QueueItem) => {
     const dispatch = dispatchDb?.getById(item.dispatchedPromptId) ?? null;
@@ -97,6 +100,12 @@ export function createQueueRoutes(
       sessionName: session?.name ?? null,
       promptPreview: dispatch ? dispatch.content.slice(0, 280) : null,
       result: item.status === "completed" ? queueItemResult(dispatch) : null,
+      // The provider pause that holds this item, if any: either the item
+      // itself hit the limit, or another prompt to the same provider did.
+      waitingForLimit:
+        item.status === "pending" && session
+          ? (pauses?.get(session.agentType) ?? null)
+          : null,
     };
   };
 
@@ -193,6 +202,33 @@ export function createQueueRoutes(
             priority: t.Optional(t.Number()),
             scheduledAt: t.Optional(t.String()),
             maxAttempts: t.Optional(t.Number({ minimum: 1, maximum: 10 })),
+          }),
+        },
+      )
+
+      // ── GET /queue/limits — Providers paused by a usage limit ─────────
+      // Registered before /queue/:id so "limits" is not read as an id.
+      .get("/queue/limits", () => ({ pauses: pauses?.list() ?? [] }))
+
+      // ── POST /queue/limits/:provider/resume — Resume a provider now ───
+      // For when the person knows the limit has reset (e.g. they upgraded
+      // the plan or switched account): runs its parked items right away.
+      .post(
+        "/queue/limits/:provider/resume",
+        ({ params, set }) => {
+          const wasPaused = pauses?.resume(params.provider) ?? false;
+          const released = queueDb.releaseLimitWaits(params.provider);
+          if (!wasPaused && released === 0) {
+            set.status = 404;
+            return {
+              error: `Queued work for ${params.provider} is not paused for a usage limit.`,
+            };
+          }
+          return { success: true, provider: params.provider, released };
+        },
+        {
+          params: t.Object({
+            provider: t.String({ minLength: 1, maxLength: 64 }),
           }),
         },
       )
