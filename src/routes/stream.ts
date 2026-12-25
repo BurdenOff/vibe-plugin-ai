@@ -18,10 +18,13 @@ import {
   type RemoteGateHostServices,
 } from "./permission-guard.js";
 import type { FileDatabase } from "../db/files.js";
-import { resolveAttachmentContexts } from "../services/attachments.js";
+import {
+  resolveAttachmentContexts,
+  sanitizeClientContexts,
+} from "../services/attachments.js";
 import {
   applySessionMcpSelection,
-  mcpConfigForProvider,
+  providerSessionConfig,
 } from "../services/session-mcp.js";
 import {
   trackActivity,
@@ -92,7 +95,7 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
             return { error: attachments.error, missing: attachments.missing };
           }
           const messageContexts: unknown[] = [
-            ...(body.contexts ?? []),
+            ...sanitizeClientContexts(body.contexts),
             ...attachments.contexts,
           ];
 
@@ -150,7 +153,7 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
           });
 
           // MCP servers chosen for this session (BOFF-25852).
-          const mcpConfig = mcpConfigForProvider(
+          const createConfig = providerSessionConfig(
             provider,
             session.config as Record<string, unknown> | undefined,
           );
@@ -174,8 +177,7 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
             if (provider.createSession) {
               try {
                 await provider.createSession({
-                  ...session.config,
-                  ...(mcpConfig ? { mcpConfig } : {}),
+                  ...createConfig,
                   name: session.name,
                   agentType: session.agentType,
                   providerConfig: {

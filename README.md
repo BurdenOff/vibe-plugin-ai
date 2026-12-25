@@ -91,6 +91,13 @@ each prompt the plugin hands the chosen servers to providers that declare
 `mcpSupport` (Claude Code in CLI mode); a session without a saved selection
 keeps the tool's own MCP configuration.
 
+Server definitions only ever come from the agent's own config file. The
+session settings `mcpConfig` and `additionalDirectories` belong to the
+agent: a value sent in `POST /api/ai/sessions` or
+`PUT /api/ai/sessions/:id/config` is dropped, and so is `metadata.directory`
+on contexts sent with a message. The folders a provider CLI may read are the
+agent's own attachment folders for that message, nothing else.
+
 ### Prompt queue
 
 `POST /api/ai/dispatch/compose` prepares a prompt (template, variables,

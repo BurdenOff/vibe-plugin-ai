@@ -28,10 +28,14 @@ import {
   type PermissionAwareProvider,
   type RemoteGateHostServices,
 } from "./permission-guard.js";
-import { resolveAttachmentContexts } from "../services/attachments.js";
+import {
+  resolveAttachmentContexts,
+  sanitizeClientContexts,
+} from "../services/attachments.js";
 import {
   applySessionMcpSelection,
-  mcpConfigForProvider,
+  providerSessionConfig,
+  withoutAgentOwnedConfig,
 } from "../services/session-mcp.js";
 import {
   trackActivity,
@@ -343,8 +347,12 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
           if (body.workspaceId) contextPatch.workspaceId = body.workspaceId;
           if (body.createdByUserId)
             contextPatch.createdByUserId = body.createdByUserId;
+          // mcpConfig and additionalDirectories are agent-owned (see
+          // AGENT_OWNED_SESSION_CONFIG_KEYS): a client value is dropped.
           const config = {
-            ...((body.config ?? {}) as Record<string, unknown>),
+            ...withoutAgentOwnedConfig(
+              body.config as Record<string, unknown> | undefined,
+            ),
             ...contextPatch,
           };
           const providerConfig =
@@ -513,7 +521,7 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
             return { error: attachments.error, missing: attachments.missing };
           }
           const messageContexts: unknown[] = [
-            ...(body.contexts ?? []),
+            ...sanitizeClientContexts(body.contexts),
             ...attachments.contexts,
           ];
 
@@ -677,7 +685,7 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
           });
 
           // MCP servers chosen for this session (BOFF-25852).
-          const mcpConfig = mcpConfigForProvider(
+          const createConfig = providerSessionConfig(
             provider,
             session.config as Record<string, unknown> | undefined,
           );
@@ -687,8 +695,7 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
             if (provider.createSession) {
               try {
                 await provider.createSession({
-                  ...session.config,
-                  ...(mcpConfig ? { mcpConfig } : {}),
+                  ...createConfig,
                   name: session.name,
                   agentType: targetAgentType,
                   model:
@@ -918,7 +925,11 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
               })
             | undefined;
 
-          const incomingConfig = (body.config ?? {}) as Record<string, unknown>;
+          // mcpConfig and additionalDirectories are agent-owned (see
+          // AGENT_OWNED_SESSION_CONFIG_KEYS): a client value is dropped.
+          const incomingConfig = withoutAgentOwnedConfig(
+            body.config as Record<string, unknown> | undefined,
+          );
           if (incomingConfig["permissionMode"] !== undefined) {
             const effectiveExecMode = resolveEffectiveExecMode(
               provider ?? {},
@@ -957,7 +968,10 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
           }
 
           // Update local config
-          const mergedConfig = { ...session.config, ...body.config };
+          const mergedConfig = withoutAgentOwnedConfig({
+            ...(session.config as Record<string, unknown> | undefined),
+            ...incomingConfig,
+          });
           sessionDb.update(params.id, {
             name: body.name,
             config: mergedConfig,

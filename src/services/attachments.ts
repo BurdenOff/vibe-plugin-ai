@@ -144,3 +144,34 @@ export function resolveAttachmentContexts(
   }
   return { ok: true, contexts };
 }
+
+/**
+ * Contexts sent by a client with a message, minus the fields only the agent
+ * may set. `metadata.directory` tells a provider CLI which folder it may
+ * read (`--add-dir`); it is set by {@link resolveAttachmentContexts} for the
+ * agent's own attachment folders and is removed from anything a client
+ * sends.
+ */
+export function sanitizeClientContexts(
+  contexts: unknown[] | undefined,
+): unknown[] {
+  return (contexts ?? []).map((context) => {
+    if (!context || typeof context !== "object" || Array.isArray(context)) {
+      return context;
+    }
+    const metadata = (context as { metadata?: unknown }).metadata;
+    if (
+      !metadata ||
+      typeof metadata !== "object" ||
+      Array.isArray(metadata) ||
+      !("directory" in metadata)
+    ) {
+      return context;
+    }
+    const cleanMetadata: Record<string, unknown> = {
+      ...(metadata as Record<string, unknown>),
+    };
+    delete cleanMetadata["directory"];
+    return { ...(context as Record<string, unknown>), metadata: cleanMetadata };
+  });
+}

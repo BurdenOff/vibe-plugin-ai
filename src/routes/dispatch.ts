@@ -26,7 +26,7 @@ import {
 } from "./permission-guard.js";
 import {
   applySessionMcpSelection,
-  mcpConfigForProvider,
+  providerSessionConfig,
 } from "../services/session-mcp.js";
 import {
   trackActivity,
@@ -141,7 +141,7 @@ export function createDispatchRoutes(deps: DispatchRouteDeps) {
     logDb.append({ sessionId, type: "input", content });
 
     const sessionConfig = session.config as Record<string, unknown> | undefined;
-    const mcpConfig = mcpConfigForProvider(provider, sessionConfig);
+    const createConfig = providerSessionConfig(provider, sessionConfig);
     await applySessionMcpSelection(provider, sessionId, sessionConfig);
     const finishActivity = trackActivity(activity, {
       agentType: session.agentType,
@@ -160,8 +160,7 @@ export function createDispatchRoutes(deps: DispatchRouteDeps) {
         const msg = firstErr instanceof Error ? firstErr.message : "";
         if (msg.includes("not found") && provider.createSession) {
           await provider.createSession({
-            ...session.config,
-            ...(mcpConfig ? { mcpConfig } : {}),
+            ...createConfig,
             name: session.name,
             agentType: session.agentType,
             providerConfig: {

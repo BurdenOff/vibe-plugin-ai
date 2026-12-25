@@ -21,7 +21,7 @@ import type { SessionDatabase } from "../db/sessions.js";
 import type { LogDatabase } from "../db/logs.js";
 import {
   applySessionMcpSelection,
-  mcpConfigForProvider,
+  providerSessionConfig,
 } from "./session-mcp.js";
 import { trackActivity, type ActivityReporter } from "./activity-events.js";
 
@@ -216,7 +216,7 @@ export class QueueProcessor {
     });
 
     const sessionConfig = session.config as Record<string, unknown> | undefined;
-    const mcpConfig = mcpConfigForProvider(provider, sessionConfig);
+    const createConfig = providerSessionConfig(provider, sessionConfig);
     await applySessionMcpSelection(provider, session.id, sessionConfig);
     const finishActivity = trackActivity(this.deps.activity, {
       agentType: session.agentType,
@@ -237,8 +237,7 @@ export class QueueProcessor {
         const msg = firstErr instanceof Error ? firstErr.message : "";
         if (/not found/i.test(msg) && provider.createSession) {
           await provider.createSession({
-            ...session.config,
-            ...(mcpConfig ? { mcpConfig } : {}),
+            ...createConfig,
             name: session.name,
             agentType: session.agentType,
             providerConfig: {
