@@ -20,14 +20,20 @@ import { QueueDatabase } from "./db/queue.js";
 import { FileDatabase } from "./db/files.js";
 import { InstructionManifestDatabase } from "./db/instruction-manifest.js";
 import { LaneDatabase } from "./db/lanes.js";
+import { SessionGitDatabase } from "./db/session-git.js";
 import { getDataDir } from "./db/data-dir.js";
 import { LaneService } from "./services/lanes.js";
+import { SessionGitTracker } from "./services/session-git.js";
 import { createLaneRoutes } from "./routes/lanes.js";
 import { createPromptRoutes } from "./routes/prompts.js";
 import { createContextRoutes } from "./routes/contexts.js";
 import { createSessionRoutes } from "./routes/sessions.js";
 import { createDispatchRoutes } from "./routes/dispatch.js";
 import { createQueueRoutes } from "./routes/queue.js";
+import {
+  createReportRoutes,
+  type GitOpsPullRequestSource,
+} from "./routes/reports.js";
 import { createStatsRoutes } from "./routes/stats.js";
 import { createApiDescriptorRoutes } from "./routes/api-descriptor.js";
 import { createStreamRoutes } from "./routes/stream.js";
@@ -461,6 +467,8 @@ export const createPlugin: VibePluginFactory = (
   let laneDb: LaneDatabase | null = null;
   let laneService: LaneService | null = null;
   let lanePruneTimer: ReturnType<typeof setInterval> | null = null;
+  let sessionGitDb: SessionGitDatabase | null = null;
+  let gitTracker: SessionGitTracker | null = null;
   let queueProcessor: QueueProcessor | null = null;
   // Providers whose usage limit is used up (BOFF-23759), shared by the
   // queue processor and the queue routes of this profile.
@@ -505,6 +513,7 @@ export const createPlugin: VibePluginFactory = (
     await Promise.all(
       [
         laneDb,
+        sessionGitDb,
         promptDb,
         contextDb,
         sessionDb,
@@ -545,7 +554,9 @@ export const createPlugin: VibePluginFactory = (
       fileDb &&
       instructionManifestDb &&
       laneDb &&
-      laneService
+      laneService &&
+      sessionGitDb &&
+      gitTracker
     ) {
       return false;
     }
@@ -566,6 +577,17 @@ export const createPlugin: VibePluginFactory = (
       sessionActivity: (id) => sessions.getById(id)?.updatedAt ?? null,
       sessionBusy: (id) => sessions.getById(id)?.status === "processing",
     });
+    // Session git links (BOFF-23756): which branches a session worked on,
+    // read when it produces output, so it can be matched to its PR. Opened
+    // once with the other tables so the listeners are registered once.
+    const gitDb = new SessionGitDatabase(storage, kvLogger);
+    const tracker = new SessionGitTracker({ sessionDb, gitDb });
+    logDb.onAppend((rec) => {
+      if (rec.type === "output") tracker.observe(rec.sessionId);
+    });
+    sessionDb.onPurge((id) => tracker.forget(id));
+    sessionGitDb = gitDb;
+    gitTracker = tracker;
     return true;
   };
 
@@ -853,6 +875,8 @@ export const createPlugin: VibePluginFactory = (
         laneDb = null;
       }
       laneService = null;
+      sessionGitDb = null;
+      gitTracker = null;
 
       hostServicesRef = null;
     },
@@ -912,6 +936,9 @@ export const createPlugin: VibePluginFactory = (
       }
       const lanesDb = requireDb(laneDb, "LaneDatabase");
       const lanes = requireDb(laneService, "LaneService");
+
+      const gitDb = requireDb(sessionGitDb, "SessionGitDatabase");
+      const tracker = requireDb(gitTracker, "SessionGitTracker");
 
       const app = new Elysia();
 
@@ -1001,6 +1028,26 @@ export const createPlugin: VibePluginFactory = (
           pauses: providerPauses,
         }),
         createStatsRoutes(getSessionDb(), getLogDb()),
+        createReportRoutes({
+          sessionDb: getSessionDb(),
+          logDb: getLogDb(),
+          gitDb,
+          tracker,
+          getAIProvider,
+          getGitOpsProvider: (host) => {
+            const registry = hostServicesRef?.serviceRegistry;
+            return (
+              registry?.getProviderByName<GitOpsPullRequestSource>(
+                "gitops",
+                `gitops-${host}`,
+              ) ??
+              registry?.getProviderByName<GitOpsPullRequestSource>(
+                "gitops",
+                host,
+              )
+            );
+          },
+        }),
         createApiDescriptorRoutes(),
         createInstructionRoutes({
           sessionDb: getSessionDb(),
