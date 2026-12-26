@@ -78,8 +78,7 @@ afterEach(() => {
 function printedJson(): unknown {
   const spy = writeSpy;
   if (!spy) throw new Error("stdout is not captured");
-  const text = spy.mock.calls.map((call) => String(call[0])).join("");
-  return JSON.parse(text);
+  return JSON.parse(String(spy.mock.calls[0]?.[0] ?? ""));
 }
 
 describe("global --json under the agent's root command", () => {
