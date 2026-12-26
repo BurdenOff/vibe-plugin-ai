@@ -20,14 +20,20 @@ import { QueueDatabase } from "./db/queue.js";
 import { FileDatabase } from "./db/files.js";
 import { InstructionManifestDatabase } from "./db/instruction-manifest.js";
 import { LaneDatabase } from "./db/lanes.js";
+import { SessionGitDatabase } from "./db/session-git.js";
 import { getDataDir } from "./db/data-dir.js";
 import { LaneService } from "./services/lanes.js";
+import { SessionGitTracker } from "./services/session-git.js";
 import { createLaneRoutes } from "./routes/lanes.js";
 import { createPromptRoutes } from "./routes/prompts.js";
 import { createContextRoutes } from "./routes/contexts.js";
 import { createSessionRoutes } from "./routes/sessions.js";
 import { createDispatchRoutes } from "./routes/dispatch.js";
 import { createQueueRoutes } from "./routes/queue.js";
+import {
+  createReportRoutes,
+  type GitOpsPullRequestSource,
+} from "./routes/reports.js";
 import { createStatsRoutes } from "./routes/stats.js";
 import { createApiDescriptorRoutes } from "./routes/api-descriptor.js";
 import { createStreamRoutes } from "./routes/stream.js";
@@ -456,6 +462,7 @@ export const createPlugin: VibePluginFactory = (
   let instructionManifestDb: InstructionManifestDatabase | null = null;
   let laneDb: LaneDatabase | null = null;
   let laneService: LaneService | null = null;
+  let sessionGitDb: SessionGitDatabase | null = null;
   let queueProcessor: QueueProcessor | null = null;
   // Providers whose usage limit is used up (BOFF-23759), shared by the
   // queue processor and the queue routes of this profile.
@@ -682,6 +689,7 @@ export const createPlugin: VibePluginFactory = (
       ) {
         await Promise.all([
           laneDb?.hydrate(),
+          sessionGitDb?.hydrate(),
           promptDb.hydrate(),
           contextDb.hydrate(),
           sessionDb.hydrate(),
@@ -827,6 +835,19 @@ export const createPlugin: VibePluginFactory = (
       laneDb = lanesDb;
       laneService = lanes;
 
+      // Session git links (BOFF-23756): which branches a session worked on,
+      // read when it produces output, so it can be matched to its PR.
+      const gitDb = new SessionGitDatabase(storage, kvLogger);
+      sessionGitDb = gitDb;
+      const gitTracker = new SessionGitTracker({
+        sessionDb: getSessionDb(),
+        gitDb,
+      });
+      getLogDb().onAppend((rec) => {
+        if (rec.type === "output") gitTracker.observe(rec.sessionId);
+      });
+      getSessionDb().onPurge((id) => gitTracker.forget(id));
+
       const app = new Elysia();
 
       // Tool detection: the registered AI providers with their live state,
@@ -914,6 +935,26 @@ export const createPlugin: VibePluginFactory = (
           pauses: providerPauses,
         }),
         createStatsRoutes(getSessionDb(), getLogDb()),
+        createReportRoutes({
+          sessionDb: getSessionDb(),
+          logDb: getLogDb(),
+          gitDb,
+          tracker: gitTracker,
+          getAIProvider,
+          getGitOpsProvider: (host) => {
+            const registry = hostServicesRef?.serviceRegistry;
+            return (
+              registry?.getProviderByName<GitOpsPullRequestSource>(
+                "gitops",
+                `gitops-${host}`,
+              ) ??
+              registry?.getProviderByName<GitOpsPullRequestSource>(
+                "gitops",
+                host,
+              )
+            );
+          },
+        }),
         createApiDescriptorRoutes(),
         createInstructionRoutes({
           sessionDb: getSessionDb(),
