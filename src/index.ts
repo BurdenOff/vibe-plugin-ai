@@ -55,6 +55,7 @@ import { createContextFileRoutes } from "./routes/context-files.js";
 import { QueueProcessor } from "./services/queue-processor.js";
 import { buildToolRows } from "./services/ai-tools.js";
 import { registerAiToolCommands } from "./services/ai-tool-commands.js";
+import { inheritGlobalOutputFlags } from "./utils/global-output-flags.js";
 import {
   ProviderStatusTracker,
   chooseDefaultProvider,
@@ -1073,6 +1074,11 @@ export const createPlugin: VibePluginFactory = (
           .description(
             "AI orchestration — tools, prompts, contexts, sessions, dispatch",
           );
+
+      // `vibe ai list --json` and `vibe --json ai list`: the root command
+      // takes a global --json/--plain, so hand it to the subcommand that
+      // runs (BOFF-35902).
+      inheritGlobalOutputFlags(aiCmd);
 
       // ── vibe ai list | check | install | init (BOFF-33913) ───────────
       registerAiToolCommands(aiCmd, { host: () => hostServices });

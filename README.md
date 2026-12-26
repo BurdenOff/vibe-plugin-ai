@@ -53,6 +53,8 @@ Copilot, OpenAI Compatible, then the rest) is marked `isDefault`;
 ```bash
 vibe ai list                  # Providers of this agent and tools you can add, with status
 vibe ai list --plain          # The same as plain text (no colour codes)
+vibe ai list --json           # The same as JSON (also `vibe --json ai list`)
+vibe ai check --json          # Readiness of each provider as JSON
 vibe ai check                 # Which providers are ready; exits 1 when none is
 vibe ai install copilot       # Install a provider's CLI through its plugin
 vibe ai init claude           # Create starter config (CLAUDE.md)

@@ -124,4 +124,24 @@ describe("vibe ai command group is shared between plugins", () => {
       expect.arrayContaining(["--cwd", "--json", "--plain"]),
     );
   });
+
+  it("hands a global --json to every `vibe ai` subcommand (BOFF-35902)", async () => {
+    const program = makeProgram()
+      .option("--json", "global")
+      .option("--plain", "global");
+    setupAiPlugin(program);
+    const ai = aiGroups(program)[0] as Command;
+    // A subcommand added later, by this or another plugin, is covered too.
+    const seen: Array<{ json?: boolean; plain?: boolean }> = [];
+    ai.command("probe")
+      .option("--json", "local")
+      .option("--plain", "local")
+      .action((options: { json?: boolean; plain?: boolean }) => {
+        seen.push({ ...options });
+      });
+
+    await program.parseAsync(["node", "vibe", "--json", "ai", "probe"]);
+    await program.parseAsync(["node", "vibe", "--plain", "ai", "probe"]);
+    expect(seen).toEqual([{ json: true }, { plain: true }]);
+  });
 });
