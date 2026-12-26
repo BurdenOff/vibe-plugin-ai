@@ -491,6 +491,76 @@ export const createPlugin: VibePluginFactory = (
   const getInstructionManifestDb = (): InstructionManifestDatabase =>
     requireDb(instructionManifestDb, "InstructionManifestDatabase");
 
+  // True once onServerStart has run for this instance. Tables opened after
+  // that are hydrated when they are opened.
+  let lifecycleStarted = false;
+
+  /** Warm the in-memory cache of every table from the agent's storage. */
+  const hydrateDatabases = async (): Promise<void> => {
+    await Promise.all(
+      [
+        laneDb,
+        promptDb,
+        contextDb,
+        sessionDb,
+        logDb,
+        dispatchDb,
+        queueDb,
+        fileDb,
+        instructionManifestDb,
+      ].map((db) => db?.hydrate()),
+    );
+  };
+
+  /**
+   * Open the tables of this plugin instance once and share them.
+   *
+   * The agent calls createRoutes more than once for the same instance: once
+   * for the main router, once for the profile router
+   * (`/api/profiles/<profile>/...`) and again whenever it rebuilds its
+   * routers after a runtime plugin install. Building new tables on each call
+   * left the routers that were built first holding tables that onServerStart
+   * never hydrated, so after every agent restart those routes listed no
+   * lanes, prompts or sessions although the records were still in storage
+   * (BOFF-23750). Every router now reads and writes the same tables.
+   *
+   * Returns true when this call opened the tables.
+   */
+  const openDatabases = (
+    storage: StorageProvider,
+    kvLogger: HostServices["logger"] | undefined,
+  ): boolean => {
+    if (
+      promptDb &&
+      contextDb &&
+      sessionDb &&
+      logDb &&
+      dispatchDb &&
+      queueDb &&
+      fileDb &&
+      instructionManifestDb &&
+      laneDb &&
+      laneService
+    ) {
+      return false;
+    }
+    promptDb = new PromptDatabase(storage, kvLogger);
+    contextDb = new ContextDatabase(storage, kvLogger);
+    sessionDb = new SessionDatabase(storage, kvLogger);
+    logDb = new LogDatabase(storage, kvLogger);
+    dispatchDb = new DispatchedPromptDatabase(storage, kvLogger);
+    queueDb = new QueueDatabase(storage, kvLogger);
+    fileDb = new FileDatabase(storage, kvLogger);
+    instructionManifestDb = new InstructionManifestDatabase(storage, kvLogger);
+    laneDb = new LaneDatabase(storage, kvLogger);
+    laneService = new LaneService({
+      db: laneDb,
+      dataDir: getDataDir(),
+      audit: () => hostServicesRef?.audit,
+    });
+    return true;
+  };
+
   const getAIProvider = (agentType: string): unknown | undefined =>
     hostServicesRef?.serviceRegistry?.getProviderByName("ai", agentType);
 
@@ -670,28 +740,8 @@ export const createPlugin: VibePluginFactory = (
       // Hydrate all KV tables from the agent's encrypted storage before
       // handling any requests. DBs were constructed in createRoutes; here
       // we warm the in-memory cache.
-      if (
-        promptDb &&
-        contextDb &&
-        sessionDb &&
-        logDb &&
-        dispatchDb &&
-        queueDb &&
-        fileDb &&
-        instructionManifestDb
-      ) {
-        await Promise.all([
-          laneDb?.hydrate(),
-          promptDb.hydrate(),
-          contextDb.hydrate(),
-          sessionDb.hydrate(),
-          logDb.hydrate(),
-          dispatchDb.hydrate(),
-          queueDb.hydrate(),
-          fileDb.hydrate(),
-          instructionManifestDb.hydrate(),
-        ]);
-      }
+      await hydrateDatabases();
+      lifecycleStarted = true;
 
       // Register log ingester service for provider plugins.
       hs.serviceRegistry?.registerService(
@@ -807,25 +857,20 @@ export const createPlugin: VibePluginFactory = (
       hostServicesRef = deps?.hostServices || null;
       const kvLogger = deps?.hostServices?.logger;
 
-      promptDb = new PromptDatabase(storage, kvLogger);
-      contextDb = new ContextDatabase(storage, kvLogger);
-      sessionDb = new SessionDatabase(storage, kvLogger);
-      logDb = new LogDatabase(storage, kvLogger);
-      dispatchDb = new DispatchedPromptDatabase(storage, kvLogger);
-      queueDb = new QueueDatabase(storage, kvLogger);
-      fileDb = new FileDatabase(storage, kvLogger);
-      instructionManifestDb = new InstructionManifestDatabase(
-        storage,
-        kvLogger,
-      );
-      const lanesDb = new LaneDatabase(storage, kvLogger);
-      const lanes = new LaneService({
-        db: lanesDb,
-        dataDir: getDataDir(),
-        audit: () => hostServicesRef?.audit,
-      });
-      laneDb = lanesDb;
-      laneService = lanes;
+      const opened = openDatabases(storage, kvLogger);
+      if (opened && lifecycleStarted) {
+        // Opened after onServerStart (the agent stopped this instance and
+        // built its routes again): hydrate now so the new tables do not
+        // start empty.
+        void hydrateDatabases().catch((err: unknown) =>
+          kvLogger?.error(
+            "ai-plugin",
+            `Hydrating AI storage after a route rebuild failed: ${String(err)}`,
+          ),
+        );
+      }
+      const lanesDb = requireDb(laneDb, "LaneDatabase");
+      const lanes = requireDb(laneService, "LaneService");
 
       const app = new Elysia();
 
