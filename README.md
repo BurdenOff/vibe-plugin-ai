@@ -207,6 +207,70 @@ to the agent's audit log as `ai.lane.*` events; list them with
 marks lanes whose folder was deleted as missing and registers worktrees it
 finds under the lanes folder without a record, so nothing is lost track of.
 
+- `GET /api/ai/lanes/:id/diff` returns the lane's changes against the point
+  it left its base branch: its commits, staged and unstaged edits and new
+  files, as one unified diff with per-file counts (cut at `maxBytes`,
+  default 1 MiB). The web app shows it as the live diff preview of each lane
+  on the vibe's Git tab.
+
+#### Lane setup: `.vibe-worktree-setup`
+
+A new lane is a clean checkout, so files Git does not track (`.env`,
+`node_modules`, local certificates) are missing there. Put a
+`.vibe-worktree-setup` file at the repository root and every new lane is
+prepared the same way, one step per line:
+
+```text
+# Lines run in order when a lane is created.
+link .env              # link the main checkout's file or folder into the lane
+link node_modules      # a folder becomes a junction on Windows
+copy .env.local        # the lane gets its own copy
+run bun install        # runs in the lane folder, without a shell
+```
+
+- Paths are relative to the repository root and must stay inside it (no
+  absolute paths, no `..`, nothing under `.git`). Sources are read only
+  from the main checkout and targets written only inside the lane, after
+  following links. A target the lane already has is left alone.
+- `link` and `copy` always run. On Windows without Developer Mode a file
+  link is not allowed, so the file is copied and the step says so.
+- `run` starts the program directly: no pipes, `&&`, redirects or shell
+  variables (use one `run` line per command, or call a script). Commands get
+  `VIBE_LANE_PATH`, `VIBE_LANE_BRANCH` and `VIBE_LANE_REPO_ROOT`, stop after
+  `VIBE_AI_LANE_SETUP_TIMEOUT_SEC` seconds (default 600) and run in the
+  background, so the session can start at once. Because a command is code
+  running on your machine, commands follow the Full Auto rule: they run for
+  a caller on the agent machine, or when the operator sets
+  `VIBE_ALLOW_LANE_SETUP_COMMANDS=1` (or allows remote Full Auto). Otherwise
+  the step is marked skipped with that next step.
+- The result of every step is stored on the lane (`setup`), written to the
+  audit log as `ai.lane.setup`, and `POST /api/ai/lanes/:id/setup` runs the
+  file again. The links are removed before the lane's folder, so finishing
+  or pruning a lane never touches what they point to, and they do not count
+  as unsaved work.
+
+#### Pruning stale lanes
+
+When the agent starts, and every six hours while it runs, it tidies the
+lanes folder (also on demand with `POST /api/ai/lanes/prune`, `dryRun: true`
+to preview):
+
+- A lane idle for `VIBE_AI_LANE_STALE_DAYS` days (default 14; idle means no
+  session activity, no commit and no change to the lane) that holds no
+  uncommitted files and no commits missing elsewhere is finished: its folder
+  is removed and its branch kept. A lane that holds work is never removed;
+  it is reported as kept with the reason. `0` turns this off.
+- A lane whose folder is gone is first marked missing, and closed only
+  after it has been missing for more than a day, so a lane on a removable or
+  network disk works again when the disk comes back. Git's worktree entry is
+  pruned only when the lane is closed.
+- Finished lanes leave the list after `VIBE_AI_LANE_HISTORY_DAYS` days
+  (default 30; `0` keeps them).
+
+Before a new lane is refused for the lane limit or low disk, the same
+pruning runs once to make room. Every prune that changes something is
+written to the audit log as `ai.lane.pruned`.
+
 ## Requirements
 
 - VibeControls Agent >= 1.1.0

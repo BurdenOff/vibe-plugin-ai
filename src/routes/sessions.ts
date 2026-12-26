@@ -23,6 +23,7 @@ import type {
 import {
   checkRemoteFullAutoGate,
   isValidPermissionMode,
+  laneSetupCommandsAllowed,
   resolveProviderSupportedPermissionModes,
   validatePermissionModeForProvider,
   type PermissionAwareProvider,
@@ -480,6 +481,8 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
                 name: body.name,
                 vibeId: body.vibeId ?? null,
                 createdByUserId: body.createdByUserId ?? null,
+                allowSetupCommands:
+                  await laneSetupCommandsAllowed(hostServices),
               });
             } catch (err) {
               return laneErrorResponse(err, set);

@@ -115,6 +115,9 @@ import { resolveProviderSupportedPermissionModes } from "./routes/permission-gua
 
 export type { ProfileContext, VibePlugin, VibePluginFactory };
 
+/** How often idle and vanished lanes are pruned while the agent runs. */
+const LANE_PRUNE_MS = 6 * 60 * 60 * 1000;
+
 const PROVIDER_MODES: ProviderMode[] = ["sdk", "cli"];
 
 export interface AIProviderSummary {
@@ -457,6 +460,7 @@ export const createPlugin: VibePluginFactory = (
   let instructionManifestDb: InstructionManifestDatabase | null = null;
   let laneDb: LaneDatabase | null = null;
   let laneService: LaneService | null = null;
+  let lanePruneTimer: ReturnType<typeof setInterval> | null = null;
   let queueProcessor: QueueProcessor | null = null;
   // Providers whose usage limit is used up (BOFF-23759), shared by the
   // queue processor and the queue routes of this profile.
@@ -554,10 +558,13 @@ export const createPlugin: VibePluginFactory = (
     fileDb = new FileDatabase(storage, kvLogger);
     instructionManifestDb = new InstructionManifestDatabase(storage, kvLogger);
     laneDb = new LaneDatabase(storage, kvLogger);
+    const sessions = sessionDb;
     laneService = new LaneService({
       db: laneDb,
       dataDir: getDataDir(),
       audit: () => hostServicesRef?.audit,
+      sessionActivity: (id) => sessions.getById(id)?.updatedAt ?? null,
+      sessionBusy: (id) => sessions.getById(id)?.status === "processing",
     });
     return true;
   };
@@ -764,6 +771,30 @@ export const createPlugin: VibePluginFactory = (
         } catch (err) {
           log.warn(`Lane recovery scan failed: ${String(err)}`);
         }
+        // Stale-lane pruning: now, then every six hours while the agent runs.
+        const pruneLanes = async () => {
+          const lanes = laneService;
+          if (!lanes) return;
+          try {
+            const pruned = await lanes.prune();
+            if (
+              pruned.finishedStale.length > 0 ||
+              pruned.markedMissing.length > 0 ||
+              pruned.closedMissing.length > 0 ||
+              pruned.removedRecords > 0
+            ) {
+              log.info(
+                `Lanes pruned: ${pruned.finishedStale.length} idle finished, ${pruned.markedMissing.length} newly missing (closed after a day), ${pruned.closedMissing.length} missing closed, ${pruned.removedRecords} old records dropped, ${pruned.kept.length} idle kept with work`,
+              );
+            }
+          } catch (err) {
+            log.warn(`Lane pruning failed: ${String(err)}`);
+          }
+        };
+        await pruneLanes();
+        if (lanePruneTimer) clearInterval(lanePruneTimer);
+        lanePruneTimer = setInterval(() => void pruneLanes(), LANE_PRUNE_MS);
+        lanePruneTimer.unref?.();
       }
 
       log.info("AI orchestration hub started — all databases hydrated");
@@ -807,6 +838,15 @@ export const createPlugin: VibePluginFactory = (
       if (instructionManifestDb) {
         instructionManifestDb.close();
         instructionManifestDb = null;
+      }
+      if (lanePruneTimer) {
+        clearInterval(lanePruneTimer);
+        lanePruneTimer = null;
+      }
+      if (laneService) {
+        // Stop setup commands with the agent; the lane records them as
+        // stopped on the next start.
+        void laneService.stopSetups();
       }
       if (laneDb) {
         laneDb.close();
@@ -909,6 +949,7 @@ export const createPlugin: VibePluginFactory = (
           laneDb: lanesDb,
           lanes,
           sessionDb: getSessionDb(),
+          hostServices: deps?.hostServices,
         }),
         createDispatchRoutes({
           dispatchDb: getDispatchDb(),

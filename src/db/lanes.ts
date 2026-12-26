@@ -13,6 +13,7 @@
 import { KVStore, query } from "./kv-store.js";
 import type { KVLogger } from "./kv-store.js";
 import type { StorageProvider } from "./storage-provider-types.js";
+import type { LaneSetupState } from "../services/lane-setup.js";
 
 /**
  * - `active`: the worktree exists and may be used.
@@ -46,11 +47,32 @@ export interface LaneRecord {
   createdAt: string;
   updatedAt: string;
   finishedAt: string | null;
+  /**
+   * Result of the repository's `.vibe-worktree-setup` file, when it has
+   * one. Absent on lanes created before setup files existed.
+   */
+  setup?: LaneSetupState | null;
+  /** Why the lane was finished by the agent itself ("stale", "missing"). */
+  prunedReason?: "stale" | "missing" | null;
+  /**
+   * When the agent first saw the lane's folder gone. Pruning closes a
+   * missing lane only a day after this, so a removable or network disk has
+   * time to come back. Absent on lanes marked missing by older builds,
+   * which fall back to `updatedAt`.
+   */
+  missingSince?: string | null;
 }
 
 export type CreateLaneRecordInput = Omit<
   LaneRecord,
-  "status" | "createdAt" | "updatedAt" | "finishedAt" | "recovered"
+  | "status"
+  | "createdAt"
+  | "updatedAt"
+  | "finishedAt"
+  | "recovered"
+  | "setup"
+  | "prunedReason"
+  | "missingSince"
 > & { recovered?: boolean };
 
 const NAMESPACE = "ai:lanes";
@@ -121,7 +143,16 @@ export class LaneDatabase {
   async update(
     id: string,
     patch: Partial<
-      Pick<LaneRecord, "name" | "sessionId" | "status" | "finishedAt">
+      Pick<
+        LaneRecord,
+        | "name"
+        | "sessionId"
+        | "status"
+        | "finishedAt"
+        | "setup"
+        | "prunedReason"
+        | "missingSince"
+      >
     >,
   ): Promise<LaneRecord | null> {
     const existing = this.store.get(id);

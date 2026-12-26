@@ -20,9 +20,24 @@
  *   code from the refusal; that code is derived from the exact files and
  *   commits listed, so a confirmation never covers work it did not name.
  * - Recovery: on agent start every open lane is checked. A lane whose folder
- *   is gone is marked `missing` and Git's worktree list is pruned; a
- *   worktree found under the lanes folder without a record is registered
- *   again as a recovered lane so it can be seen and finished.
+ *   is gone is marked `missing` (Git's worktree entry is kept, so the lane
+ *   works again if its disk comes back); a worktree found under the lanes
+ *   folder without a record is registered again as a recovered lane so it
+ *   can be seen and finished.
+ * - Setup: a repository may hold a `.vibe-worktree-setup` file that links or
+ *   copies untracked files (`.env`, `node_modules`) into each new lane and
+ *   runs commands there (see lane-setup.ts). Links are removed before the
+ *   worktree is, so removing a lane can never reach into the main checkout.
+ * - Pruning: on agent start and every few hours, a lane whose folder is
+ *   gone is first marked `missing`, and closed only once it has been
+ *   missing for a day (a removable or network disk may come back); lanes idle for `VIBE_AI_LANE_STALE_DAYS` (default 14) that
+ *   hold no uncommitted files and no commits missing elsewhere are finished
+ *   (the branch stays), and records of lanes finished more than
+ *   `VIBE_AI_LANE_HISTORY_DAYS` ago (default 30) are dropped. A lane that
+ *   holds work is never removed by pruning; it is reported instead. The same
+ *   pruning runs once before a lane is refused for the limit or low disk.
+ * - Diff: a lane's changes against the point it left its base (committed,
+ *   staged, unstaged and new files) are served as one unified diff.
  *
  * Git is always run without a shell, with an argument array, prompts off
  * and a fixed locale, so no ref, path or name can be read as a command.
@@ -39,6 +54,20 @@ import {
 } from "node:fs";
 import path from "node:path";
 import type { LaneDatabase, LaneRecord } from "../db/lanes.js";
+import {
+  applyFileStep,
+  isSymlink,
+  outputTail,
+  previewLaneSetup,
+  readLaneSetup,
+  removeSetupLinks,
+  runSetupCommand,
+  setupLinkTargets,
+  type CommandRunner,
+  type LaneSetupPreview,
+  type LaneSetupState,
+  type LaneSetupStepResult,
+} from "./lane-setup.js";
 
 // ── Git runner ────────────────────────────────────────────────────────
 
@@ -85,6 +114,7 @@ export type LaneErrorCode =
   | "LANE_NOT_FOUND"
   | "LANE_BUSY"
   | "LANE_HAS_UNSAVED_WORK"
+  | "LANE_NO_SETUP"
   | "LANE_GIT_FAILED";
 
 const STATUS_BY_CODE: Record<LaneErrorCode, number> = {
@@ -98,6 +128,7 @@ const STATUS_BY_CODE: Record<LaneErrorCode, number> = {
   LANE_NOT_FOUND: 404,
   LANE_BUSY: 409,
   LANE_HAS_UNSAVED_WORK: 409,
+  LANE_NO_SETUP: 404,
   LANE_GIT_FAILED: 500,
 };
 
@@ -262,6 +293,15 @@ export function lossConfirmationCode(
     .slice(0, 12);
 }
 
+function nonNegativeIntFromEnv(
+  env: Record<string, string | undefined>,
+  name: string,
+  fallback: number,
+): number {
+  const parsed = Number.parseInt(env[name] ?? "", 10);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
 function positiveIntFromEnv(
   env: Record<string, string | undefined>,
   name: string,
@@ -286,6 +326,14 @@ export interface LaneServiceOptions {
   env?: Record<string, string | undefined>;
   /** Free bytes on the disk holding `dir`; replaceable for tests. */
   freeBytes?: (dir: string) => number | null;
+  /** Runs `run` steps of a setup file; replaceable for tests. */
+  commandRunner?: CommandRunner;
+  /** Last activity of the AI session in a lane (ISO time), for pruning. */
+  sessionActivity?: (sessionId: string) => string | null;
+  /** Whether the AI session in a lane is working right now. */
+  sessionBusy?: (sessionId: string) => boolean;
+  /** Clock; replaceable for tests. */
+  now?: () => Date;
 }
 
 export interface RepoInfo {
@@ -297,6 +345,8 @@ export interface RepoInfo {
   branches: string[];
   /** Why lanes are not offered, when `isGitRepo` is false. */
   reason?: string;
+  /** The repository's `.vibe-worktree-setup`, summarised; null when absent. */
+  setup?: LaneSetupPreview | null;
 }
 
 export interface LaneLiveStatus {
@@ -324,6 +374,11 @@ export interface CreateLaneInput {
   sessionId?: string | null;
   vibeId?: string | null;
   createdByUserId?: string | null;
+  /**
+   * Whether `run` steps of the setup file may run for this caller. The
+   * routes decide it (local caller or operator opt-in); default false.
+   */
+  allowSetupCommands?: boolean;
 }
 
 export interface FinishLaneInput {
@@ -340,12 +395,74 @@ export interface FinishLaneResult {
 }
 
 const MAX_LISTED = 50;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_DIFF_BYTES = 1024 * 1024;
+const MAX_DIFF_BYTES = 4 * 1024 * 1024;
+const MAX_UNTRACKED_IN_DIFF = 50;
+
+export interface LaneDiffFile {
+  path: string;
+  additions: number | null;
+  deletions: number | null;
+  binary: boolean;
+  /** True for a file Git does not track yet. */
+  untracked: boolean;
+}
+
+export interface LaneDiff {
+  laneId: string;
+  branch: string;
+  /** What the diff is measured against (base branch name or short sha). */
+  comparedTo: string | null;
+  /** The commit the lane's changes start from (merge base with its base). */
+  fromSha: string | null;
+  files: LaneDiffFile[];
+  /** Unified diff text, cut at `maxBytes`. */
+  patch: string;
+  truncated: boolean;
+  generatedAt: string;
+}
+
+export interface PruneOptions {
+  /** Report what would happen and change nothing. */
+  dryRun?: boolean;
+}
+
+export interface PruneResult {
+  dryRun: boolean;
+  /** Lanes finished because they were idle and held no work. */
+  finishedStale: string[];
+  /** Lanes whose folder was found gone and that are now marked missing. */
+  markedMissing: string[];
+  /** Lanes closed because their folder had been gone for more than a day. */
+  closedMissing: string[];
+  /** Records of long-finished lanes dropped from the list. */
+  removedRecords: number;
+  /** Idle lanes kept because they still hold work, and why. */
+  kept: Array<{ id: string; branch: string; reason: string }>;
+  staleDays: number;
+  historyDays: number;
+}
 
 export class LaneService {
   readonly lanesRoot: string;
   readonly maxLanes: number;
   readonly minFreeBytes: number;
+  /** Idle days before a clean lane is finished by pruning (0 = never). */
+  readonly staleDays: number;
+  /** Days a finished lane stays in the list (0 = forever). */
+  readonly historyDays: number;
+  readonly setupTimeoutMs: number;
   private readonly db: LaneDatabase;
+  private readonly commandRunner: CommandRunner;
+  private readonly sessionActivity: (sessionId: string) => string | null;
+  private readonly sessionBusy: (sessionId: string) => boolean;
+  private readonly now: () => Date;
+  /** Setups whose commands are still running, by lane id. */
+  private readonly runningSetups = new Map<
+    string,
+    { done: Promise<void>; abort: AbortController }
+  >();
   private readonly git: GitRunner;
   private readonly audit: () => LaneAuditSink | undefined;
   private readonly freeBytes: (dir: string) => number | null;
@@ -362,6 +479,18 @@ export class LaneService {
     this.minFreeBytes =
       positiveIntFromEnv(env, "VIBE_AI_LANES_MIN_FREE_MB", 2048) * 1024 * 1024;
     this.freeBytes = opts.freeBytes ?? defaultFreeBytes;
+    this.staleDays = nonNegativeIntFromEnv(env, "VIBE_AI_LANE_STALE_DAYS", 14);
+    this.historyDays = nonNegativeIntFromEnv(
+      env,
+      "VIBE_AI_LANE_HISTORY_DAYS",
+      30,
+    );
+    this.setupTimeoutMs =
+      positiveIntFromEnv(env, "VIBE_AI_LANE_SETUP_TIMEOUT_SEC", 600) * 1000;
+    this.commandRunner = opts.commandRunner ?? runSetupCommand;
+    this.sessionActivity = opts.sessionActivity ?? (() => null);
+    this.sessionBusy = opts.sessionBusy ?? (() => false);
+    this.now = opts.now ?? (() => new Date());
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -444,6 +573,7 @@ export class LaneService {
       currentBranch,
       defaultBase,
       branches,
+      setup: previewLaneSetup(repoRoot),
     };
   }
 
@@ -462,7 +592,12 @@ export class LaneService {
     }
     const repoRoot = info.repoRoot;
 
-    const open = this.db.open().length;
+    let open = this.db.open().length;
+    if (open >= this.maxLanes) {
+      // Make room from lanes that hold nothing before refusing.
+      await this.pruneUnlocked({});
+      open = this.db.open().length;
+    }
     if (open >= this.maxLanes) {
       this.audit()?.emit("ai.lane.refused", {
         reason: "limit",
@@ -479,7 +614,13 @@ export class LaneService {
     }
 
     mkdirSync(this.lanesRoot, { recursive: true });
-    const free = this.freeBytes(this.lanesRoot);
+    let free = this.freeBytes(this.lanesRoot);
+    if (free !== null && free < this.minFreeBytes) {
+      const pruned = await this.pruneUnlocked({});
+      if (pruned.finishedStale.length > 0) {
+        free = this.freeBytes(this.lanesRoot);
+      }
+    }
     if (free !== null && free < this.minFreeBytes) {
       this.audit()?.emit("ai.lane.refused", {
         reason: "disk",
@@ -560,8 +701,9 @@ export class LaneService {
       repoRoot,
     );
 
+    let rec: LaneRecord;
     try {
-      const rec = await this.db.create({
+      rec = await this.db.create({
         id: randomUUID(),
         name,
         repoRoot,
@@ -573,17 +715,6 @@ export class LaneService {
         vibeId: input.vibeId ?? null,
         createdByUserId: input.createdByUserId ?? null,
       });
-      this.audit()?.emit("ai.lane.created", {
-        laneId: rec.id,
-        repoRoot,
-        branch,
-        baseRef,
-        worktreePath,
-        sessionId: rec.sessionId,
-        vibeId: rec.vibeId,
-        userId: rec.createdByUserId,
-      });
-      return rec;
     } catch (err) {
       // No record means nobody could find the worktree again: undo it.
       await this.git(
@@ -593,6 +724,17 @@ export class LaneService {
       await this.git(["branch", "-D", "--", branch], repoRoot);
       throw err;
     }
+    this.audit()?.emit("ai.lane.created", {
+      laneId: rec.id,
+      repoRoot,
+      branch,
+      baseRef,
+      worktreePath,
+      sessionId: rec.sessionId,
+      vibeId: rec.vibeId,
+      userId: rec.createdByUserId,
+    });
+    return this.startSetup(rec, input.allowSetupCommands === true);
   }
 
   /** Links a lane to the session that runs in it. */
@@ -623,6 +765,14 @@ export class LaneService {
       return { ...empty, exists: true, error: st.stderr.trim() };
     }
     const parsed = parseStatusV2(st.stdout);
+    // Links a setup file made are not the lane's work: removing them loses
+    // nothing, so they are neither counted nor named.
+    const links = setupLinkTargets(lane.setup);
+    if (links.size > 0) {
+      parsed.changedFiles = parsed.changedFiles.filter(
+        (p) => !isUnderAny(p.replace(/\/$/, ""), links),
+      );
+    }
     let ahead = parsed.ahead;
     let behind = parsed.behind;
     let comparedTo = parsed.upstream;
@@ -732,6 +882,13 @@ export class LaneService {
         "Wait for it to finish or stop it, then finish the lane.",
       );
     }
+    if (this.runningSetups.has(lane.id)) {
+      throw new LaneError(
+        "LANE_BUSY",
+        "The lane's setup commands are still running.",
+        "Wait for the setup to end (see the lane's setup state), then finish the lane.",
+      );
+    }
 
     let discardedFiles: string[] = [];
     let unpushedCommits: string[] = [];
@@ -766,6 +923,7 @@ export class LaneService {
           );
         }
       }
+      this.dropSetupLinks(lane);
       await this.gitOk(
         [
           "worktree",
@@ -815,18 +973,22 @@ export class LaneService {
       const known = new Set<string>();
       for (const lane of this.db.open()) {
         known.add(normalise(lane.worktreePath));
-        if (lane.status === "active" && !existsSync(lane.worktreePath)) {
-          await this.db.update(lane.id, { status: "missing" });
-          if (existsSync(lane.repoRoot)) {
-            await this.git(["worktree", "prune"], lane.repoRoot);
-          }
-          missing.push(lane.id);
-          this.audit()?.emit("ai.lane.missing", {
-            laneId: lane.id,
-            worktreePath: lane.worktreePath,
+        if (
+          lane.setup?.status === "running" &&
+          !this.runningSetups.has(lane.id)
+        ) {
+          await this.db.update(lane.id, {
+            setup: interruptedSetup(lane.setup, this.now()),
           });
+        }
+        if (lane.status === "active" && !existsSync(lane.worktreePath)) {
+          await this.markMissing(lane);
+          missing.push(lane.id);
         } else if (lane.status === "missing" && existsSync(lane.worktreePath)) {
-          await this.db.update(lane.id, { status: "active" });
+          await this.db.update(lane.id, {
+            status: "active",
+            missingSince: null,
+          });
         }
       }
       if (!existsSync(this.lanesRoot)) return { missing, recovered };
@@ -887,6 +1049,496 @@ export class LaneService {
     return rec;
   }
 
+  // ── Setup (.vibe-worktree-setup) ────────────────────────────────────
+
+  /**
+   * Applies the repository's setup file to a new lane: links and copies
+   * now, commands in the background. Never throws: a failed step is
+   * recorded on the lane and the lane stays usable.
+   */
+  private async startSetup(
+    rec: LaneRecord,
+    allowCommands: boolean,
+  ): Promise<LaneRecord> {
+    let parsed: ReturnType<typeof readLaneSetup>;
+    try {
+      parsed = readLaneSetup(rec.repoRoot);
+    } catch {
+      parsed = null;
+    }
+    if (!parsed) return rec;
+    const steps: LaneSetupStepResult[] = parsed.steps.map((step) => {
+      if (step.kind !== "run") {
+        return applyFileStep(step, rec.repoRoot, rec.worktreePath);
+      }
+      return allowCommands
+        ? {
+            line: step.line,
+            kind: step.kind,
+            target: step.target,
+            status: "pending",
+          }
+        : {
+            line: step.line,
+            kind: step.kind,
+            target: step.target,
+            status: "skipped",
+            message:
+              "Commands from .vibe-worktree-setup run only when the agent allows commands from this caller. Set VIBE_ALLOW_LANE_SETUP_COMMANDS=1 on the agent, then use Run setup again.",
+          };
+    });
+    const pending = parsed.steps.filter(
+      (_, i) => steps[i]?.status === "pending",
+    );
+    const state: LaneSetupState = {
+      file: parsed.file,
+      status:
+        pending.length > 0 ? "running" : finalStatus(steps, parsed.errors),
+      steps,
+      commandsAllowed: allowCommands,
+      errors: parsed.errors,
+      startedAt: this.now().toISOString(),
+      finishedAt: pending.length > 0 ? null : this.now().toISOString(),
+    };
+    const saved = (await this.db.update(rec.id, { setup: state })) ?? rec;
+    if (pending.length === 0) {
+      this.emitSetup(saved, state);
+      return saved;
+    }
+    const abort = new AbortController();
+    const done = this.runSetupCommands(saved, state, abort.signal)
+      .catch(() => undefined)
+      .finally(() => this.runningSetups.delete(rec.id));
+    this.runningSetups.set(rec.id, { done, abort });
+    return saved;
+  }
+
+  private async runSetupCommands(
+    lane: LaneRecord,
+    initial: LaneSetupState,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const steps = initial.steps.map((s) => ({ ...s }));
+    const parsed = readLaneSetup(lane.repoRoot);
+    const argvByLine = new Map(
+      (parsed?.steps ?? [])
+        .filter((s) => s.kind === "run" && s.argv)
+        .map((s) => [s.line, s.argv ?? []] as const),
+    );
+    const save = async (status: LaneSetupState["status"]) => {
+      const finished = status !== "running";
+      const state: LaneSetupState = {
+        ...initial,
+        status,
+        steps: steps.map((s) => ({ ...s })),
+        finishedAt: finished ? this.now().toISOString() : null,
+      };
+      await this.db.update(lane.id, { setup: state });
+      if (finished) this.emitSetup(lane, state);
+    };
+    let failed = false;
+    for (const step of steps) {
+      if (step.status !== "pending") continue;
+      if (failed || signal.aborted) {
+        step.status = "skipped";
+        step.message = signal.aborted
+          ? "The agent stopped before this command ran."
+          : "An earlier command failed.";
+        continue;
+      }
+      const argv = argvByLine.get(step.line);
+      if (!argv) {
+        step.status = "failed";
+        step.message =
+          "The setup file changed while the lane was set up. Use Run setup again.";
+        failed = true;
+        continue;
+      }
+      step.status = "running";
+      await save("running");
+      const started = Date.now();
+      const res = await this.commandRunner(
+        argv,
+        lane.worktreePath,
+        {
+          ...process.env,
+          VIBE_LANE_PATH: lane.worktreePath,
+          VIBE_LANE_BRANCH: lane.branch,
+          VIBE_LANE_REPO_ROOT: lane.repoRoot,
+        },
+        this.setupTimeoutMs,
+        signal,
+      );
+      step.durationMs = Date.now() - started;
+      step.output = outputTail(res.output);
+      if (res.code === 0) {
+        step.status = "ok";
+      } else {
+        step.status = "failed";
+        step.message = res.timedOut
+          ? `Stopped after ${Math.round(this.setupTimeoutMs / 1000)} s. Raise VIBE_AI_LANE_SETUP_TIMEOUT_SEC on the agent if it needs longer.`
+          : res.code === null
+            ? "The command could not start."
+            : `Exited with code ${res.code}.`;
+        failed = true;
+      }
+    }
+    await save(finalStatus(steps, initial.errors));
+  }
+
+  private emitSetup(lane: LaneRecord, state: LaneSetupState): void {
+    const count = (status: string) =>
+      state.steps.filter((s) => s.status === status).length;
+    this.audit()?.emit("ai.lane.setup", {
+      laneId: lane.id,
+      repoRoot: lane.repoRoot,
+      branch: lane.branch,
+      status: state.status,
+      ok: count("ok"),
+      skipped: count("skipped"),
+      failed: count("failed"),
+      commands: state.steps.filter((s) => s.kind === "run").length,
+      commandsAllowed: state.commandsAllowed,
+    });
+  }
+
+  /** Runs the setup file again on an open lane (targets that exist stay). */
+  rerunSetup(laneId: string, allowCommands: boolean): Promise<LaneRecord> {
+    return this.serial(async () => {
+      const lane = this.db.getById(laneId);
+      if (!lane || lane.status !== "active" || !existsSync(lane.worktreePath)) {
+        throw new LaneError(
+          "LANE_NOT_FOUND",
+          "This lane does not exist, is finished or its folder is gone.",
+          "Refresh the lane list.",
+        );
+      }
+      if (this.runningSetups.has(lane.id)) {
+        throw new LaneError(
+          "LANE_BUSY",
+          "The lane's setup is already running.",
+          "Wait for it to end, then try again.",
+        );
+      }
+      if (!readLaneSetup(lane.repoRoot)) {
+        throw new LaneError(
+          "LANE_NO_SETUP",
+          "The repository has no .vibe-worktree-setup file.",
+          "Add a .vibe-worktree-setup file at the repository root (see the lanes docs), then run setup again.",
+        );
+      }
+      return this.startSetup(lane, allowCommands);
+    });
+  }
+
+  /** Resolves when the lane's setup commands have ended (tests, shutdown). */
+  async waitForSetup(laneId: string): Promise<void> {
+    await this.runningSetups.get(laneId)?.done;
+  }
+
+  /** Stops every running setup command (agent shutdown). */
+  async stopSetups(): Promise<void> {
+    const running = [...this.runningSetups.values()];
+    for (const r of running) r.abort.abort();
+    await Promise.all(running.map((r) => r.done));
+  }
+
+  /** Removes the links a setup made; refuses if one cannot be removed. */
+  private dropSetupLinks(lane: LaneRecord): void {
+    removeSetupLinks(lane.worktreePath, lane.setup);
+    for (const target of setupLinkTargets(lane.setup)) {
+      const p = path.join(lane.worktreePath, ...target.split("/"));
+      if (isSymlink(p)) {
+        throw new LaneError(
+          "LANE_GIT_FAILED",
+          `The link "${target}" made by the lane setup could not be removed.`,
+          `Remove the link ${p} on the agent machine (only the link, not what it points to), then finish the lane again.`,
+        );
+      }
+    }
+  }
+
+  // ── Diff ────────────────────────────────────────────────────────────
+
+  /**
+   * The lane's changes against the point it left its base: commits on the
+   * lane, staged and unstaged edits, and files Git does not track yet.
+   */
+  async diff(
+    laneId: string,
+    opts: { maxBytes?: number } = {},
+  ): Promise<LaneDiff> {
+    const lane = this.db.getById(laneId);
+    if (!lane || lane.status === "finished") {
+      throw new LaneError(
+        "LANE_NOT_FOUND",
+        "This lane does not exist or is already finished.",
+        "Refresh the lane list.",
+      );
+    }
+    if (!existsSync(lane.worktreePath)) {
+      throw new LaneError(
+        "LANE_NOT_FOUND",
+        "The lane's folder is gone, so there is nothing to compare.",
+        "Finish the lane to close it; its branch is kept.",
+      );
+    }
+    const maxBytes = Math.min(
+      Math.max(opts.maxBytes ?? DEFAULT_DIFF_BYTES, 1024),
+      MAX_DIFF_BYTES,
+    );
+    const wt = lane.worktreePath;
+    const target = await this.resolveBase(lane);
+    let fromSha: string | null = null;
+    if (target) {
+      const mb = await this.git(["merge-base", "HEAD", target.sha], wt);
+      fromSha = mb.code === 0 ? mb.stdout.trim() : target.sha;
+    }
+    const from = fromSha ?? "HEAD";
+    const common = [
+      "--no-color",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-renames",
+    ];
+    const [numstat, patch, others] = await Promise.all([
+      this.git(["diff", ...common, "--numstat", from, "--"], wt),
+      this.git(["diff", ...common, from, "--"], wt),
+      this.git(["ls-files", "--others", "--exclude-standard", "-z"], wt),
+    ]);
+    if (numstat.code !== 0 || patch.code !== 0) {
+      throw new LaneError(
+        "LANE_GIT_FAILED",
+        `git diff failed: ${(numstat.stderr || patch.stderr).trim()}`,
+        "Check the lane folder on the agent machine (run `git status` there), then try again.",
+      );
+    }
+    const files: LaneDiffFile[] = parseNumstat(numstat.stdout);
+    const links = setupLinkTargets(lane.setup);
+    const untracked = others.stdout
+      .split("\0")
+      .filter((p) => p && !isUnderAny(p, links));
+    const parts: string[] = [patch.stdout];
+    for (const file of untracked.slice(0, MAX_UNTRACKED_IN_DIFF)) {
+      const res = await this.git(
+        [
+          "diff",
+          "--no-index",
+          "--no-color",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--",
+          "/dev/null",
+          file,
+        ],
+        wt,
+      );
+      // `--no-index` exits 1 when the files differ, which they always do.
+      const text = res.code === 0 || res.code === 1 ? res.stdout : "";
+      const binary = /^Binary files /m.test(text);
+      files.push({
+        path: file,
+        additions: binary ? null : countLines(text, "+"),
+        deletions: binary ? null : 0,
+        binary,
+        untracked: true,
+      });
+      parts.push(text);
+    }
+    for (const file of untracked.slice(MAX_UNTRACKED_IN_DIFF)) {
+      files.push({
+        path: file,
+        additions: null,
+        deletions: null,
+        binary: false,
+        untracked: true,
+      });
+    }
+    const full = parts.filter(Boolean).join("");
+    const truncated =
+      Buffer.byteLength(full, "utf8") > maxBytes ||
+      untracked.length > MAX_UNTRACKED_IN_DIFF;
+    return {
+      laneId: lane.id,
+      branch: lane.branch,
+      comparedTo: target?.label ?? null,
+      fromSha,
+      files,
+      patch: cutAtLine(full, maxBytes),
+      truncated,
+      generatedAt: this.now().toISOString(),
+    };
+  }
+
+  // ── Pruning ─────────────────────────────────────────────────────────
+
+  /**
+   * Closes lanes whose folder is gone, finishes idle lanes that hold no
+   * work and drops old finished records. Never removes a lane with
+   * uncommitted files or commits that exist nowhere else.
+   */
+  prune(opts: PruneOptions = {}): Promise<PruneResult> {
+    return this.serial(() => this.pruneUnlocked(opts));
+  }
+
+  private async pruneUnlocked(opts: PruneOptions): Promise<PruneResult> {
+    const dryRun = opts.dryRun === true;
+    const now = this.now().getTime();
+    const result: PruneResult = {
+      dryRun,
+      finishedStale: [],
+      markedMissing: [],
+      closedMissing: [],
+      removedRecords: 0,
+      kept: [],
+      staleDays: this.staleDays,
+      historyDays: this.historyDays,
+    };
+    for (const lane of this.db.open()) {
+      const present = existsSync(lane.worktreePath);
+      if (lane.status === "missing" && present) {
+        // Its disk came back; its idle time is judged on the next run.
+        if (!dryRun) {
+          await this.db.update(lane.id, {
+            status: "active",
+            missingSince: null,
+          });
+        }
+        continue;
+      }
+      if (!present) {
+        // First time the folder is seen gone: mark it and give a folder on
+        // a removable or network disk a day to come back.
+        if (lane.status !== "missing") {
+          result.markedMissing.push(lane.id);
+          if (!dryRun) await this.markMissing(lane);
+          continue;
+        }
+        const since = Date.parse(lane.missingSince ?? lane.updatedAt);
+        if (Number.isFinite(since) && now - since < DAY_MS) continue;
+        result.closedMissing.push(lane.id);
+        if (!dryRun) await this.closePruned(lane, "missing");
+        continue;
+      }
+      if (this.staleDays === 0) continue;
+      const idleSince = await this.lastActivity(lane);
+      if (now - idleSince < this.staleDays * DAY_MS) continue;
+      const reason = await this.keepReason(lane);
+      if (reason) {
+        result.kept.push({ id: lane.id, branch: lane.branch, reason });
+        continue;
+      }
+      result.finishedStale.push(lane.id);
+      if (!dryRun) {
+        try {
+          this.dropSetupLinks(lane);
+          await this.gitOk(
+            ["worktree", "remove", "--", lane.worktreePath],
+            lane.repoRoot,
+          );
+        } catch (err) {
+          result.finishedStale.pop();
+          result.kept.push({
+            id: lane.id,
+            branch: lane.branch,
+            reason: `Could not remove the folder: ${err instanceof Error ? err.message : String(err)}`,
+          });
+          continue;
+        }
+        await this.closePruned(lane, "stale");
+      }
+    }
+    if (this.historyDays > 0) {
+      for (const lane of this.db.all()) {
+        if (lane.status !== "finished" || !lane.finishedAt) continue;
+        if (now - Date.parse(lane.finishedAt) < this.historyDays * DAY_MS) {
+          continue;
+        }
+        result.removedRecords++;
+        if (!dryRun) await this.db.remove(lane.id);
+      }
+    }
+    if (
+      !dryRun &&
+      (result.finishedStale.length > 0 ||
+        result.closedMissing.length > 0 ||
+        result.removedRecords > 0)
+    ) {
+      this.audit()?.emit("ai.lane.pruned", {
+        finishedStale: result.finishedStale,
+        closedMissing: result.closedMissing,
+        removedRecords: result.removedRecords,
+        kept: result.kept.length,
+        staleDays: this.staleDays,
+      });
+    }
+    return result;
+  }
+
+  /**
+   * Marks a lane whose folder is gone as missing, from now. Git's worktree
+   * entry is left alone so the lane works again if its disk comes back;
+   * closing the lane a day later prunes it.
+   */
+  private async markMissing(lane: LaneRecord): Promise<void> {
+    await this.db.update(lane.id, {
+      status: "missing",
+      missingSince: this.now().toISOString(),
+    });
+    this.audit()?.emit("ai.lane.missing", {
+      laneId: lane.id,
+      worktreePath: lane.worktreePath,
+    });
+  }
+
+  private async closePruned(
+    lane: LaneRecord,
+    reason: "stale" | "missing",
+  ): Promise<void> {
+    if (existsSync(lane.repoRoot)) {
+      await this.git(["worktree", "prune"], lane.repoRoot);
+    }
+    await this.db.update(lane.id, {
+      status: "finished",
+      finishedAt: this.now().toISOString(),
+      prunedReason: reason,
+    });
+  }
+
+  /** Newest of: lane record change, its session's activity, its last commit. */
+  private async lastActivity(lane: LaneRecord): Promise<number> {
+    const times = [Date.parse(lane.createdAt), Date.parse(lane.updatedAt)];
+    if (lane.sessionId) {
+      const at = this.sessionActivity(lane.sessionId);
+      if (at) times.push(Date.parse(at));
+    }
+    const head = await this.git(
+      ["log", "-1", "--format=%cI", "HEAD"],
+      lane.worktreePath,
+    );
+    if (head.code === 0 && head.stdout.trim()) {
+      times.push(Date.parse(head.stdout.trim()));
+    }
+    return Math.max(...times.filter((t) => Number.isFinite(t)));
+  }
+
+  /** Why an idle lane must stay, or null when finishing it loses nothing. */
+  private async keepReason(lane: LaneRecord): Promise<string | null> {
+    if (lane.sessionId && this.sessionBusy(lane.sessionId)) {
+      return "Its AI session is working.";
+    }
+    if (this.runningSetups.has(lane.id)) return "Its setup is running.";
+    const live = await this.liveStatus(lane);
+    if (live.error) return `Git could not read it: ${live.error}`;
+    if (live.changedFiles > 0) {
+      return `${live.changedFiles} uncommitted file${live.changedFiles === 1 ? "" : "s"}.`;
+    }
+    if (live.unpushedCommits.length > 0) {
+      return `${live.unpushedCommits.length} commit${live.unpushedCommits.length === 1 ? "" : "s"} on no remote.`;
+    }
+    return null;
+  }
+
   private resolveExistingDir(p: string): string | null {
     if (typeof p !== "string" || !p.trim() || !path.isAbsolute(p.trim())) {
       return null;
@@ -898,6 +1550,111 @@ export class LaneService {
       return null;
     }
   }
+}
+
+/** Whether `p` is one of `roots` or inside one (`/` separated paths). */
+function isUnderAny(p: string, roots: Set<string>): boolean {
+  for (const root of roots) {
+    if (p === root || p.startsWith(`${root}/`)) return true;
+  }
+  return false;
+}
+
+function finalStatus(
+  steps: LaneSetupStepResult[],
+  errors: Array<{ line: number; message: string }>,
+): LaneSetupState["status"] {
+  return errors.length > 0 || steps.some((s) => s.status === "failed")
+    ? "failed"
+    : "done";
+}
+
+/** A setup the agent stopped in the middle of, as recorded after restart. */
+function interruptedSetup(state: LaneSetupState, now: Date): LaneSetupState {
+  return {
+    ...state,
+    status: "failed",
+    finishedAt: now.toISOString(),
+    steps: state.steps.map((s) =>
+      s.status === "running" || s.status === "pending"
+        ? {
+            ...s,
+            status: "failed",
+            message: "Stopped by an agent restart. Use Run setup again.",
+          }
+        : s,
+    ),
+  };
+}
+
+/** Parses `git diff --numstat` (without -z; renames are off). */
+export function parseNumstat(output: string): LaneDiffFile[] {
+  const files: LaneDiffFile[] = [];
+  for (const line of output.split("\n")) {
+    const m = /^(\d+|-)\t(\d+|-)\t(.+)$/.exec(line);
+    if (!m) continue;
+    const binary = m[1] === "-" && m[2] === "-";
+    files.push({
+      path: unquoteGitPath(m[3] ?? ""),
+      additions: binary ? null : Number(m[1]),
+      deletions: binary ? null : Number(m[2]),
+      binary,
+      untracked: false,
+    });
+  }
+  return files;
+}
+
+/** Undoes Git's C-style quoting of unusual paths ("a\tb", octal bytes). */
+export function unquoteGitPath(p: string): string {
+  if (!(p.startsWith('"') && p.endsWith('"') && p.length >= 2)) return p;
+  const body = p.slice(1, -1);
+  const bytes: number[] = [];
+  const simple: Record<string, number> = {
+    n: 10,
+    t: 9,
+    r: 13,
+    '"': 34,
+    "\\": 92,
+    a: 7,
+    b: 8,
+    f: 12,
+    v: 11,
+  };
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i] ?? "";
+    if (ch !== "\\") {
+      bytes.push(...Buffer.from(ch, "utf8"));
+      continue;
+    }
+    const next = body[i + 1] ?? "";
+    if (/[0-7]/.test(next)) {
+      bytes.push(Number.parseInt(body.slice(i + 1, i + 4), 8));
+      i += 3;
+    } else {
+      bytes.push(simple[next] ?? next.charCodeAt(0));
+      i += 1;
+    }
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+/** Lines that start with `marker` but are not a file header (`+++`). */
+function countLines(text: string, marker: "+" | "-"): number {
+  let n = 0;
+  for (const line of text.split("\n")) {
+    if (line.startsWith(marker) && !line.startsWith(marker.repeat(3))) n++;
+  }
+  return n;
+}
+
+/** At most `maxBytes` of UTF-8, cut at the last whole line. */
+function cutAtLine(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  const head = buf.subarray(0, maxBytes).toString("utf8");
+  const nl = head.lastIndexOf("\n");
+  return nl > 0 ? head.slice(0, nl + 1) : head;
 }
 
 function buildLossMessage(
