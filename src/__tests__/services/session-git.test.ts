@@ -188,6 +188,115 @@ describe("SessionGitTracker", () => {
     expect(await tracker.refresh("missing")).toBeNull();
   });
 
+  it("records the lane branch with the lane's repository when HEAD moved", async () => {
+    await git(["remote", "add", "origin", "https://github.com/o/r.git"], repo);
+    const worktree = path.join(tmp, "wt");
+    await git(["worktree", "add", "-q", "-b", "lane/l2", worktree], repo);
+    await git(["checkout", "-q", "-b", "elsewhere"], worktree);
+    const sessionDb = new SessionDatabase(createMockStorage());
+    const gitDb = new SessionGitDatabase(createMockStorage());
+    const lane = await sessionDb.create({
+      name: "lane",
+      agentType: "claude",
+      config: {
+        workingDirectory: worktree,
+        lane: { id: "l2", branch: "lane/l2", repoRoot: repo },
+      },
+    });
+    const tracker = new SessionGitTracker({ sessionDb, gitDb });
+    const rec = await tracker.refresh(lane.id);
+    expect(rec?.repoRoot).toBe(repo);
+    expect(rec?.remote).toBe("https://github.com/o/r.git");
+    expect(rec?.branches).toEqual(["lane/l2", "elsewhere"]);
+    expect(rec?.headSha).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  it("records the lane branch when the lane's worktree was removed", async () => {
+    await git(["remote", "add", "origin", "git@gitlab.com:g/p.git"], repo);
+    const sessionDb = new SessionDatabase(createMockStorage());
+    const gitDb = new SessionGitDatabase(createMockStorage());
+    const lane = await sessionDb.create({
+      name: "lane",
+      agentType: "claude",
+      config: {
+        workingDirectory: path.join(tmp, "finished-lane"),
+        lane: { id: "l3", branch: "lane/l3", repoRoot: repo },
+      },
+    });
+    const tracker = new SessionGitTracker({ sessionDb, gitDb });
+    const rec = await tracker.refresh(lane.id);
+    expect(rec?.repoRoot).toBe(repo);
+    expect(rec?.remote).toBe("git@gitlab.com:g/p.git");
+    expect(rec?.branches).toEqual(["lane/l3"]);
+    // The main tree's own branch and commit are not the lane's.
+    expect(rec?.headSha).toBeNull();
+  });
+
+  it("keeps the lane branch when the branch list is capped", () => {
+    const db = new SessionGitDatabase(createMockStorage());
+    const base = { repoRoot: "/r", remote: null, headSha: null };
+    for (let i = 0; i < MAX_SESSION_BRANCHES + 3; i++) {
+      db.record("s", { ...base, branch: `x${i}`, knownBranch: "lane/k" });
+    }
+    const rec = db.get("s");
+    expect(rec?.branches.length).toBe(MAX_SESSION_BRANCHES);
+    expect(rec?.branches[0]).toBe("lane/k");
+    expect(rec?.branches.at(-1)).toBe(`x${MAX_SESSION_BRANCHES + 2}`);
+  });
+
+  it("backfills only a lane's branch and remembers sessions it cannot link", async () => {
+    await git(["checkout", "-q", "-b", "feature/now"], repo);
+    const sessionDb = new SessionDatabase(createMockStorage());
+    const gitDb = new SessionGitDatabase(createMockStorage());
+    const plain = await sessionDb.create({
+      name: "plain",
+      agentType: "claude",
+      config: { workingDirectory: repo },
+    });
+    const lane = await sessionDb.create({
+      name: "lane",
+      agentType: "claude",
+      config: {
+        workingDirectory: path.join(tmp, "gone"),
+        lane: { id: "l4", branch: "lane/old", repoRoot: repo },
+      },
+    });
+    const noRoot = await sessionDb.create({
+      name: "lane-without-root",
+      agentType: "claude",
+      config: { lane: { branch: "lane/x" } },
+    });
+    let calls = 0;
+    const tracker = new SessionGitTracker({
+      sessionDb,
+      gitDb,
+      run: async (args, cwd) => {
+        calls += 1;
+        return runGit(args, cwd);
+      },
+    });
+    expect(await tracker.backfill(plain.id)).toBeNull();
+    expect(calls).toBe(0);
+    expect(tracker.isUnlinked(plain.id)).toBe(true);
+    expect(await tracker.backfill(noRoot.id)).toBeNull();
+    expect(await tracker.backfill("missing")).toBeNull();
+
+    const rec = await tracker.backfill(lane.id);
+    expect(rec?.branches).toEqual(["lane/old"]);
+    expect(rec?.headSha).toBeNull();
+    const after = calls;
+    expect(await tracker.backfill(lane.id)).toEqual(rec);
+    expect(calls).toBe(after);
+
+    // A session seen live later is linked after all.
+    expect((await tracker.refresh(plain.id))?.branches).toEqual([
+      "feature/now",
+    ]);
+    expect(tracker.isUnlinked(plain.id)).toBe(false);
+    tracker.forget(plain.id);
+    expect(gitDb.get(plain.id)).toBeNull();
+  });
+
   it("shares one read between concurrent refreshes", async () => {
     const sessionDb = new SessionDatabase(createMockStorage());
     const gitDb = new SessionGitDatabase(createMockStorage());

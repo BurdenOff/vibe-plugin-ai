@@ -4,6 +4,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { Elysia } from "elysia";
+import os from "node:os";
 
 import { LogDatabase } from "../../db/logs.js";
 import { SessionGitDatabase } from "../../db/session-git.js";
@@ -14,6 +15,7 @@ import {
   type GitOpsPullRequestSource,
   type ReportRouteDeps,
 } from "../../routes/reports.js";
+import type { GitRunner } from "../../services/lanes.js";
 import type { GitHost } from "../../services/pr-cost-report.js";
 import { SessionGitTracker } from "../../services/session-git.js";
 import { createMockStorage } from "../helpers/mock-storage.js";
@@ -35,11 +37,12 @@ async function setup(opts: {
   prs?: Pr[];
   gitops?: Partial<Record<GitHost, GitOpsPullRequestSource>>;
   priceThrows?: boolean;
+  run?: GitRunner;
 }) {
   const sessionDb = new SessionDatabase(createMockStorage());
   const logDb = new LogDatabase(createMockStorage());
   const gitDb = new SessionGitDatabase(createMockStorage());
-  const tracker = new SessionGitTracker({ sessionDb, gitDb });
+  const tracker = new SessionGitTracker({ sessionDb, gitDb, run: opts.run });
   const calls: Array<{ fqn: string; head?: string }> = [];
   const github: GitOpsPullRequestSource = {
     listPullRequests: async (fqn, o) => {
@@ -77,7 +80,7 @@ async function setup(opts: {
       opts.gitops ? opts.gitops[host] : host === "github" ? github : undefined,
     now: () => new Date("2026-12-26T00:00:00Z"),
   };
-  return { deps, sessionDb, logDb, gitDb, calls };
+  return { deps, sessionDb, logDb, gitDb, calls, tracker };
 }
 
 async function session(
@@ -237,6 +240,89 @@ describe("computePrCostReport", () => {
     const r = await computePrCostReport(t.deps, { days: 9999 });
     expect(r.days).toBe(180);
     expect(r.totals.sessions).toBe(0);
+  });
+});
+
+describe("computePrCostReport for sessions from before link tracking", () => {
+  // Every folder is a repository whose HEAD is now on feature/b.
+  const folder = os.tmpdir();
+  function fakeGit(log: string[]): GitRunner {
+    return async (args) => {
+      const cmd = args.filter((a) => !a.startsWith("-") && !a.includes("="));
+      log.push(cmd.join(" "));
+      if (cmd[0] === "rev-parse" && args.includes("--show-toplevel"))
+        return { code: 0, stdout: `${folder}\n`, stderr: "" };
+      if (cmd[0] === "symbolic-ref")
+        return { code: 0, stdout: "feature/b\n", stderr: "" };
+      if (cmd[0] === "remote" && cmd[1] === "get-url")
+        return { code: 0, stdout: "git@github.com:o/r.git\n", stderr: "" };
+      return { code: 1, stdout: "", stderr: "" };
+    };
+  }
+
+  it("links a lane to its own branch only and leaves other sessions unlinked", async () => {
+    const log: string[] = [];
+    const t = await setup({
+      prs: [pr(1, "lane/a", "merged"), pr(2, "feature/b", "open")],
+      run: fakeGit(log),
+    });
+    const plain = await t.sessionDb.create({
+      name: "plain",
+      agentType: "claude",
+      config: { model: "sonnet", workingDirectory: folder },
+    });
+    const lane = await t.sessionDb.create({
+      name: "lane",
+      agentType: "claude",
+      config: {
+        model: "sonnet",
+        workingDirectory: `${folder}/removed-worktree`,
+        lane: { id: "l1", branch: "lane/a", repoRoot: folder },
+      },
+    });
+    for (const id of [plain.id, lane.id]) {
+      t.logDb.append({
+        sessionId: id,
+        type: "output",
+        content: "",
+        tokenCount: 1_000_000,
+      });
+    }
+
+    const r = await computePrCostReport(t.deps, {});
+    // The folder's current branch (feature/b) is never used for old sessions.
+    expect(t.calls).toEqual([{ fqn: "o/r", head: "lane/a" }]);
+    expect(r.pullRequests.map((p) => p.number)).toEqual([1]);
+    expect(t.gitDb.get(lane.id)?.branches).toEqual(["lane/a"]);
+    expect(t.gitDb.get(plain.id)).toBeNull();
+    // Only the lane's repository is read (root, branch, HEAD, remote); a
+    // session that is not a lane never costs a git call in a report.
+    expect(log).toHaveLength(4);
+
+    const before = log.length;
+    await computePrCostReport(t.deps, {});
+    expect(log.length).toBe(before);
+  });
+
+  it("remembers a lane whose repository is gone and does not read it again", async () => {
+    const log: string[] = [];
+    const t = await setup({
+      run: async (args) => {
+        log.push(args.join(" "));
+        return { code: 128, stdout: "", stderr: "not a git repository" };
+      },
+    });
+    const lane = await t.sessionDb.create({
+      name: "lane",
+      agentType: "claude",
+      config: { lane: { branch: "lane/x", repoRoot: folder } },
+    });
+    await computePrCostReport(t.deps, {});
+    const first = log.length;
+    expect(first).toBeGreaterThan(0);
+    expect(t.tracker.isUnlinked(lane.id)).toBe(true);
+    await computePrCostReport(t.deps, {});
+    expect(log.length).toBe(first);
   });
 });
 

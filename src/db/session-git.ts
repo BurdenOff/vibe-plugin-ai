@@ -36,6 +36,12 @@ export interface SessionGitObservation {
   remote: string | null;
   branch: string | null;
   headSha: string | null;
+  /**
+   * A branch known for certain from the agent's own records (a lane's
+   * branch). It is always kept in the list, even when HEAD has moved away
+   * from it or the worktree is gone, and is never dropped by the cap.
+   */
+  knownBranch?: string | null;
 }
 
 const NAMESPACE = "ai:session-git";
@@ -64,12 +70,18 @@ export class SessionGitDatabase {
     const existing = this.store.get(sessionId);
     const sameRepo = existing?.repoRoot === obs.repoRoot;
     const branches = sameRepo ? [...existing.branches] : [];
+    const known = obs.knownBranch || null;
+    // The known branch is where the session started: first in the list.
+    if (known && !branches.includes(known)) branches.unshift(known);
     if (obs.branch) {
       const at = branches.indexOf(obs.branch);
       if (at >= 0) branches.splice(at, 1);
       branches.push(obs.branch);
     }
-    while (branches.length > MAX_SESSION_BRANCHES) branches.shift();
+    while (branches.length > MAX_SESSION_BRANCHES) {
+      const oldest = branches.findIndex((b) => b !== known);
+      branches.splice(oldest, 1);
+    }
     const next: SessionGitRecord = {
       sessionId,
       repoRoot: obs.repoRoot,

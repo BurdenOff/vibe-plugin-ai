@@ -184,7 +184,15 @@ the AI sessions on this agent cost for each pull request they produced.
 - While a session produces output the agent notes the repository, the
   branch and the commit of its working folder (at most once a minute, with
   read-only Git commands). Every branch seen is kept, because coding tools
-  often create a branch while they work. A lane's branch is always known.
+  often create a branch while they work. A lane's branch is always
+  recorded with the lane's repository, also when the coding tool moved to
+  another branch or the lane was finished and its worktree removed.
+- Sessions that ran before the agent had this report are linked only when
+  their branch is known for certain, which is the case for lanes. Other
+  older sessions stay unlinked and are listed under sessions with no pull
+  request, because their folder's current branch may belong to a later
+  pull request. A report runs Git for an older session at most once while
+  the agent runs, also when its folder turns out not to be a repository.
 - Each branch is matched to the pull requests opened from it in the same
   repository, through the GitOps provider plugin connected on this agent
   (GitHub, GitLab, Bitbucket or Azure DevOps). If the provider is not

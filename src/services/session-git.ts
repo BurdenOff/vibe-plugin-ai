@@ -99,12 +99,37 @@ export interface SessionGitTrackerOptions {
   throttleMs?: number;
 }
 
+/** The lane a session was started in, as the agent itself recorded it. */
+interface SessionLane {
+  branch: string;
+  repoRoot: string | null;
+}
+
+function laneOf(config: Record<string, unknown>): SessionLane | null {
+  const lane = config["lane"];
+  if (!lane || typeof lane !== "object") return null;
+  const branch: unknown = Reflect.get(lane, "branch");
+  if (typeof branch !== "string" || !branch.trim()) return null;
+  const repoRoot: unknown = Reflect.get(lane, "repoRoot");
+  return {
+    branch: branch.trim(),
+    repoRoot:
+      typeof repoRoot === "string" && isAbsolute(repoRoot) ? repoRoot : null,
+  };
+}
+
 export class SessionGitTracker {
   private readonly lastRead = new Map<string, number>();
   private readonly inFlight = new Map<
     string,
     Promise<SessionGitRecord | null>
   >();
+  /**
+   * Sessions known to have no link (their folder is not a Git repository,
+   * or they ran before tracking and their branch cannot be known). A report
+   * does not run git for them again. Cleared when a link is recorded.
+   */
+  private readonly unlinked = new Set<string>();
   private readonly run: GitRunner;
   private readonly now: () => number;
   private readonly throttleMs: number;
@@ -125,22 +150,59 @@ export class SessionGitTracker {
     void this.refresh(sessionId).catch(() => undefined);
   }
 
-  /** Read the session's folder now and store what was found. */
+  /**
+   * Read the session's folder now and store what was found. Use this only
+   * while the session is running: the folder's current branch is taken as
+   * a branch the session worked on.
+   */
   refresh(sessionId: string): Promise<SessionGitRecord | null> {
-    const pending = this.inFlight.get(sessionId);
-    if (pending) return pending;
-    this.lastRead.set(sessionId, this.now());
-    const job = this.readAndStore(sessionId).finally(() => {
-      this.inFlight.delete(sessionId);
-    });
-    this.inFlight.set(sessionId, job);
-    return job;
+    return this.once(sessionId, () => this.readAndStore(sessionId));
+  }
+
+  /**
+   * Link a session that ran before tracking existed, from what is known
+   * for certain only. A lane's branch is recorded with the lane's
+   * repository; any other session stays unlinked, because its folder's
+   * current branch says nothing about the branch it worked on back then.
+   * Runs git at most once per session: a negative result is remembered.
+   */
+  backfill(sessionId: string): Promise<SessionGitRecord | null> {
+    const existing = this.opts.gitDb.get(sessionId);
+    if (existing) return Promise.resolve(existing);
+    if (this.unlinked.has(sessionId)) return Promise.resolve(null);
+    return this.once(sessionId, () => this.backfillOne(sessionId));
+  }
+
+  /** True when the session is known to have no link. */
+  isUnlinked(sessionId: string): boolean {
+    return this.unlinked.has(sessionId);
   }
 
   /** Forget a deleted session. */
   forget(sessionId: string): void {
     this.lastRead.delete(sessionId);
+    this.unlinked.delete(sessionId);
     this.opts.gitDb.remove(sessionId);
+  }
+
+  private once(
+    sessionId: string,
+    work: () => Promise<SessionGitRecord | null>,
+  ): Promise<SessionGitRecord | null> {
+    const pending = this.inFlight.get(sessionId);
+    if (pending) return pending;
+    this.lastRead.set(sessionId, this.now());
+    const job = work()
+      .then((rec) => {
+        if (rec) this.unlinked.delete(sessionId);
+        else this.unlinked.add(sessionId);
+        return rec;
+      })
+      .finally(() => {
+        this.inFlight.delete(sessionId);
+      });
+    this.inFlight.set(sessionId, job);
+    return job;
   }
 
   private async readAndStore(
@@ -149,19 +211,45 @@ export class SessionGitTracker {
     const session = this.opts.sessionDb.getById(sessionId);
     if (!session) return null;
     const folder = session.config["workingDirectory"];
-    if (typeof folder !== "string" || !folder) return null;
-    const obs = await readSessionGit(folder, this.run);
-    if (!obs) return null;
-    // A lane's branch is known for certain; record it even when the
-    // worktree's HEAD has moved since.
-    const lane = session.config["lane"];
-    const laneBranch =
-      lane && typeof lane === "object"
-        ? Reflect.get(lane, "branch")
-        : undefined;
-    if (typeof laneBranch === "string" && laneBranch && !obs.branch) {
-      obs.branch = laneBranch;
-    }
-    return this.opts.gitDb.record(sessionId, obs);
+    const obs =
+      typeof folder === "string" && folder
+        ? await readSessionGit(folder, this.run)
+        : null;
+    const lane = laneOf(session.config);
+    if (!lane) return obs ? this.opts.gitDb.record(sessionId, obs) : null;
+    // A lane's branch is known for certain: record it with the lane's
+    // repository even when HEAD has moved away from it or the worktree
+    // was removed after "Finish lane".
+    // The worktree shares the lane repository's remotes; when the worktree
+    // is gone, the remote is read from the repository itself.
+    const repo =
+      obs ??
+      (lane.repoRoot ? await readSessionGit(lane.repoRoot, this.run) : null);
+    if (!repo) return this.opts.gitDb.get(sessionId);
+    return this.opts.gitDb.record(sessionId, {
+      repoRoot: lane.repoRoot ?? repo.repoRoot,
+      remote: obs?.remote ?? repo.remote,
+      branch: obs?.branch ?? null,
+      headSha: obs?.headSha ?? null,
+      knownBranch: lane.branch,
+    });
+  }
+
+  private async backfillOne(
+    sessionId: string,
+  ): Promise<SessionGitRecord | null> {
+    const session = this.opts.sessionDb.getById(sessionId);
+    if (!session) return null;
+    const lane = laneOf(session.config);
+    if (!lane?.repoRoot) return null;
+    const repo = await readSessionGit(lane.repoRoot, this.run);
+    if (!repo) return null;
+    return this.opts.gitDb.record(sessionId, {
+      repoRoot: lane.repoRoot,
+      remote: repo.remote,
+      branch: null,
+      headSha: null,
+      knownBranch: lane.branch,
+    });
   }
 }

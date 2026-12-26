@@ -41,6 +41,8 @@ export const MAX_REPORT_SESSIONS = 1000;
 /** Distinct repository branches looked up per report. */
 export const MAX_BRANCH_LOOKUPS = 150;
 const LOOKUP_CONCURRENCY = 4;
+/** Git reads at a time when linking sessions that ran before tracking. */
+const BACKFILL_CONCURRENCY = 4;
 
 /** The part of a GitOps provider this report uses. */
 export interface GitOpsPullRequestSource {
@@ -166,10 +168,18 @@ export async function computePrCostReport(
   );
   const sessions = listed.items.filter((s) => s.updatedAt >= since);
 
-  // Fill in a link for sessions that ran before link tracking existed.
-  for (const s of sessions) {
-    if (!deps.gitDb.get(s.id)) await deps.tracker.refresh(s.id);
-  }
+  // Sessions that ran before link tracking existed: link only what is known
+  // for certain (a lane's branch). Their folder's current branch is not
+  // used, because it may have moved on to another pull request since.
+  await pool(
+    sessions.filter(
+      (s) => !deps.gitDb.get(s.id) && !deps.tracker.isUnlinked(s.id),
+    ),
+    BACKFILL_CONCURRENCY,
+    async (s) => {
+      await deps.tracker.backfill(s.id);
+    },
+  );
 
   // Usage logs of these sessions, in one pass over the log table.
   const ids = new Set(sessions.map((s) => s.id));
