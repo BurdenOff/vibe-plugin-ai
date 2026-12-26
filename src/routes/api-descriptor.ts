@@ -350,6 +350,39 @@ const AI_ENDPOINTS: EndpointDescriptor[] = [
     description:
       "Find lanes whose folder is gone and worktrees left without a record",
   },
+  {
+    method: "GET",
+    path: "/api/ai/lanes/:id/diff",
+    description:
+      "The lane's changes against the point it left its base (commits, staged, unstaged and new files) as a unified diff",
+    parameters: {
+      maxBytes: {
+        type: "string",
+        required: false,
+        description:
+          "Cut the patch at this many bytes (default 1 MiB, max 4 MiB)",
+      },
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/ai/lanes/:id/setup",
+    description:
+      "Run the repository's .vibe-worktree-setup again on an open lane (existing targets are kept)",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/lanes/prune",
+    description:
+      "Close lanes whose folder is gone, finish idle lanes that hold no work (VIBE_AI_LANE_STALE_DAYS) and drop old finished records (VIBE_AI_LANE_HISTORY_DAYS)",
+    body: {
+      dryRun: {
+        type: "boolean",
+        required: false,
+        description: "Report what would happen and change nothing",
+      },
+    },
+  },
 
   // Dispatch
   {

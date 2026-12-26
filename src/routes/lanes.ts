@@ -13,6 +13,14 @@
  *                                    a confirmation code while work would be
  *                                    lost; repeat with `confirm` to proceed.
  *   POST /lanes/recover              Re-run the restart scan.
+ *   GET  /lanes/:id/diff             The lane's changes against its base as
+ *                                    a unified diff (committed, staged,
+ *                                    unstaged and new files).
+ *   POST /lanes/:id/setup            Run the repository's
+ *                                    .vibe-worktree-setup again on the lane.
+ *   POST /lanes/prune                Close lanes whose folder is gone, finish
+ *                                    idle lanes that hold no work, drop old
+ *                                    finished records (`dryRun` to preview).
  *
  * Sessions start in a lane through POST /sessions with a `lane` field (see
  * routes/sessions.ts).
@@ -22,11 +30,17 @@ import { Elysia, t } from "elysia";
 import type { LaneDatabase } from "../db/lanes.js";
 import type { SessionDatabase } from "../db/sessions.js";
 import { LaneError, type LaneService } from "../services/lanes.js";
+import {
+  laneSetupCommandsAllowed,
+  type RemoteGateHostServices,
+} from "./permission-guard.js";
 
 export interface LaneRouteDeps {
   laneDb: LaneDatabase;
   lanes: LaneService;
   sessionDb: SessionDatabase;
+  /** Decides whether setup commands may run for the caller. */
+  hostServices?: RemoteGateHostServices | null;
 }
 
 /** Sends a LaneError as its JSON body; anything else is rethrown. */
@@ -42,7 +56,7 @@ export function laneErrorResponse(
 }
 
 export function createLaneRoutes(deps: LaneRouteDeps) {
-  const { laneDb, lanes, sessionDb } = deps;
+  const { laneDb, lanes, sessionDb, hostServices } = deps;
 
   const limits = () => ({
     max: lanes.maxLanes,
@@ -120,6 +134,7 @@ export function createLaneRoutes(deps: LaneRouteDeps) {
             name: body.name,
             vibeId: body.vibeId ?? null,
             createdByUserId: body.createdByUserId ?? null,
+            allowSetupCommands: await laneSetupCommandsAllowed(hostServices),
           });
           set.status = 201;
           return lanes.view(lane);
@@ -163,5 +178,50 @@ export function createLaneRoutes(deps: LaneRouteDeps) {
         ),
       },
     )
-    .post("/lanes/recover", () => lanes.recover());
+    .post("/lanes/recover", () => lanes.recover())
+    .post(
+      "/lanes/prune",
+      ({ body }) => lanes.prune({ dryRun: body?.dryRun === true }),
+      {
+        body: t.Optional(t.Object({ dryRun: t.Optional(t.Boolean()) })),
+      },
+    )
+    .get(
+      "/lanes/:id/diff",
+      async ({ params, query, set }) => {
+        try {
+          const maxBytes = query.maxBytes
+            ? Number.parseInt(query.maxBytes, 10)
+            : undefined;
+          return await lanes.diff(params.id, {
+            maxBytes:
+              maxBytes !== undefined && Number.isFinite(maxBytes)
+                ? maxBytes
+                : undefined,
+          });
+        } catch (err) {
+          return laneErrorResponse(err, set);
+        }
+      },
+      {
+        params: t.Object({ id: t.String() }),
+        query: t.Object({ maxBytes: t.Optional(t.String()) }),
+      },
+    )
+    .post(
+      "/lanes/:id/setup",
+      async ({ params, set }) => {
+        try {
+          const lane = await lanes.rerunSetup(
+            params.id,
+            await laneSetupCommandsAllowed(hostServices),
+          );
+          set.status = 202;
+          return lanes.view(lane);
+        } catch (err) {
+          return laneErrorResponse(err, set);
+        }
+      },
+      { params: t.Object({ id: t.String() }) },
+    );
 }

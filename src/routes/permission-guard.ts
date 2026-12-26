@@ -222,3 +222,41 @@ export async function checkRemoteFullAutoGate(
 
   return `Full Auto mode is local-only by default and this agent does not expose host locality verification. Set ${REMOTE_FULL_AUTO_ENV}=true to allow remote Full Auto, or upgrade vibecontrols-agent.`;
 }
+
+/** Opt-in for `run` steps of `.vibe-worktree-setup` from a remote caller. */
+export const LANE_SETUP_COMMANDS_ENV = "VIBE_ALLOW_LANE_SETUP_COMMANDS";
+
+/**
+ * Whether the `run` steps of a repository's `.vibe-worktree-setup` may run
+ * for the current request (BOFF-23750). Commands are code execution on the
+ * agent machine, so they follow the same rule as Full Auto: allowed for a
+ * local caller, where the operator set `VIBE_ALLOW_LANE_SETUP_COMMANDS=1`
+ * (env or persisted security config), or where remote Full Auto is allowed.
+ * Fails closed on any error. Links and copies are not affected.
+ */
+export async function laneSetupCommandsAllowed(
+  hostServices?: RemoteGateHostServices | null,
+): Promise<boolean> {
+  if (typeof hostServices?.denyNonLocalMutation === "function") {
+    try {
+      const denied = await hostServices.denyNonLocalMutation(
+        LANE_SETUP_COMMANDS_ENV,
+      );
+      if (denied === null) return true;
+    } catch {
+      // Fall through to the explicit opt-ins below.
+    }
+  }
+  if (isTruthy(process.env[LANE_SETUP_COMMANDS_ENV])) return true;
+  if (typeof hostServices?.getConfig === "function") {
+    try {
+      const cfg = await hostServices.getConfig(
+        `security:${LANE_SETUP_COMMANDS_ENV.toLowerCase()}`,
+      );
+      if (isTruthy(cfg)) return true;
+    } catch {
+      return false;
+    }
+  }
+  return (await checkRemoteFullAutoGate(hostServices)) === null;
+}
