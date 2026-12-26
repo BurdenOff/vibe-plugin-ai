@@ -425,6 +425,12 @@ const AI_ENDPOINTS: EndpointDescriptor[] = [
     path: "/api/ai/stats/usage",
     description: "Usage breakdown by provider",
   },
+  {
+    method: "GET",
+    path: "/api/ai/reports/pr-cost",
+    description:
+      "Estimated AI cost per pull request by harness and model (vibeId, days, minMerged)",
+  },
 
   // Instruction Files
   {
