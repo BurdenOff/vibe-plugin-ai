@@ -20,15 +20,17 @@
  *   code from the refusal; that code is derived from the exact files and
  *   commits listed, so a confirmation never covers work it did not name.
  * - Recovery: on agent start every open lane is checked. A lane whose folder
- *   is gone is marked `missing` and Git's worktree list is pruned; a
- *   worktree found under the lanes folder without a record is registered
- *   again as a recovered lane so it can be seen and finished.
+ *   is gone is marked `missing` (Git's worktree entry is kept, so the lane
+ *   works again if its disk comes back); a worktree found under the lanes
+ *   folder without a record is registered again as a recovered lane so it
+ *   can be seen and finished.
  * - Setup: a repository may hold a `.vibe-worktree-setup` file that links or
  *   copies untracked files (`.env`, `node_modules`) into each new lane and
  *   runs commands there (see lane-setup.ts). Links are removed before the
  *   worktree is, so removing a lane can never reach into the main checkout.
- * - Pruning: on agent start and every few hours, lanes whose folder is gone
- *   are closed, lanes idle for `VIBE_AI_LANE_STALE_DAYS` (default 14) that
+ * - Pruning: on agent start and every few hours, a lane whose folder is
+ *   gone is first marked `missing`, and closed only once it has been
+ *   missing for a day (a removable or network disk may come back); lanes idle for `VIBE_AI_LANE_STALE_DAYS` (default 14) that
  *   hold no uncommitted files and no commits missing elsewhere are finished
  *   (the branch stays), and records of lanes finished more than
  *   `VIBE_AI_LANE_HISTORY_DAYS` ago (default 30) are dropped. A lane that
@@ -430,7 +432,9 @@ export interface PruneResult {
   dryRun: boolean;
   /** Lanes finished because they were idle and held no work. */
   finishedStale: string[];
-  /** Lanes closed because their folder was gone. */
+  /** Lanes whose folder was found gone and that are now marked missing. */
+  markedMissing: string[];
+  /** Lanes closed because their folder had been gone for more than a day. */
   closedMissing: string[];
   /** Records of long-finished lanes dropped from the list. */
   removedRecords: number;
@@ -978,17 +982,13 @@ export class LaneService {
           });
         }
         if (lane.status === "active" && !existsSync(lane.worktreePath)) {
-          await this.db.update(lane.id, { status: "missing" });
-          if (existsSync(lane.repoRoot)) {
-            await this.git(["worktree", "prune"], lane.repoRoot);
-          }
+          await this.markMissing(lane);
           missing.push(lane.id);
-          this.audit()?.emit("ai.lane.missing", {
-            laneId: lane.id,
-            worktreePath: lane.worktreePath,
-          });
         } else if (lane.status === "missing" && existsSync(lane.worktreePath)) {
-          await this.db.update(lane.id, { status: "active" });
+          await this.db.update(lane.id, {
+            status: "active",
+            missingSince: null,
+          });
         }
       }
       if (!existsSync(this.lanesRoot)) return { missing, recovered };
@@ -1387,6 +1387,7 @@ export class LaneService {
     const result: PruneResult = {
       dryRun,
       finishedStale: [],
+      markedMissing: [],
       closedMissing: [],
       removedRecords: 0,
       kept: [],
@@ -1394,9 +1395,27 @@ export class LaneService {
       historyDays: this.historyDays,
     };
     for (const lane of this.db.open()) {
-      if (lane.status === "missing" || !existsSync(lane.worktreePath)) {
-        // Give a folder on a removable or network disk a day to come back.
-        if (now - Date.parse(lane.updatedAt) < DAY_MS) continue;
+      const present = existsSync(lane.worktreePath);
+      if (lane.status === "missing" && present) {
+        // Its disk came back; its idle time is judged on the next run.
+        if (!dryRun) {
+          await this.db.update(lane.id, {
+            status: "active",
+            missingSince: null,
+          });
+        }
+        continue;
+      }
+      if (!present) {
+        // First time the folder is seen gone: mark it and give a folder on
+        // a removable or network disk a day to come back.
+        if (lane.status !== "missing") {
+          result.markedMissing.push(lane.id);
+          if (!dryRun) await this.markMissing(lane);
+          continue;
+        }
+        const since = Date.parse(lane.missingSince ?? lane.updatedAt);
+        if (Number.isFinite(since) && now - since < DAY_MS) continue;
         result.closedMissing.push(lane.id);
         if (!dryRun) await this.closePruned(lane, "missing");
         continue;
@@ -1454,6 +1473,22 @@ export class LaneService {
       });
     }
     return result;
+  }
+
+  /**
+   * Marks a lane whose folder is gone as missing, from now. Git's worktree
+   * entry is left alone so the lane works again if its disk comes back;
+   * closing the lane a day later prunes it.
+   */
+  private async markMissing(lane: LaneRecord): Promise<void> {
+    await this.db.update(lane.id, {
+      status: "missing",
+      missingSince: this.now().toISOString(),
+    });
+    this.audit()?.emit("ai.lane.missing", {
+      laneId: lane.id,
+      worktreePath: lane.worktreePath,
+    });
   }
 
   private async closePruned(

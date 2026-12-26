@@ -491,10 +491,53 @@ export type CommandRunner = (
 /** Characters cmd.exe would read as syntax when it starts a .cmd file. */
 const CMD_META = /[&|<>^%!"\r\n]/;
 
+/** How a resolved program is started, or why it is refused. */
+export type SpawnPlan =
+  | { ok: true; cmd: string[]; windowsVerbatimArguments: boolean }
+  | { ok: false; output: string };
+
 /**
- * Starts a program without a shell. On Windows a `.cmd`/`.bat` program (npm,
- * pnpm, yarn) can only be started through cmd.exe, so its arguments are
- * refused when cmd.exe would read them as syntax.
+ * Builds the command line for a resolved program. On Windows a `.cmd`/`.bat`
+ * program (npm, pnpm, yarn, npx) can only be started through cmd.exe, as
+ * `cmd.exe /d /s /c ""C:\path\npm.cmd" install"`. That last argument is
+ * already quoted the way cmd.exe's `/s` rule expects, so it must reach
+ * cmd.exe verbatim: Bun would otherwise quote it again and cmd.exe would
+ * answer "is not recognized as an internal or external command". Arguments
+ * cmd.exe would read as syntax are refused instead of escaped.
+ */
+export function planSpawn(
+  program: string,
+  resolved: string,
+  args: string[],
+  env: Record<string, string | undefined>,
+  platform: NodeJS.Platform = process.platform,
+): SpawnPlan {
+  if (platform !== "win32" || !/\.(cmd|bat)$/i.test(resolved)) {
+    return {
+      ok: true,
+      cmd: [resolved, ...args],
+      windowsVerbatimArguments: false,
+    };
+  }
+  if (args.some((a) => CMD_META.test(a))) {
+    return {
+      ok: false,
+      output: `"${program}" is a Windows batch file, and its arguments hold characters cmd.exe would run as commands (& | < > ^ % ! "). Call a script instead.`,
+    };
+  }
+  const line = [resolved, ...args]
+    .map((a) => (a === "" || /\s/.test(a) ? `"${a}"` : a))
+    .join(" ");
+  return {
+    ok: true,
+    cmd: [env["ComSpec"] ?? "cmd.exe", "/d", "/s", "/c", `"${line}"`],
+    windowsVerbatimArguments: true,
+  };
+}
+
+/**
+ * Starts a program without a shell (a Windows batch file goes through
+ * cmd.exe, see `planSpawn`).
  */
 export const runSetupCommand: CommandRunner = async (
   argv,
@@ -515,23 +558,9 @@ export const runSetupCommand: CommandRunner = async (
       timedOut: false,
     };
   }
-  let cmd = [resolved, ...args];
-  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(resolved)) {
-    if (args.some((a) => CMD_META.test(a))) {
-      return {
-        code: null,
-        output: `"${program}" is a Windows batch file, and its arguments hold characters cmd.exe would run as commands (& | < > ^ % ! "). Call a script instead.`,
-        timedOut: false,
-      };
-    }
-    cmd = [
-      env["ComSpec"] ?? "cmd.exe",
-      "/d",
-      "/s",
-      "/c",
-      `"${[resolved, ...args].map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(" ")}"`,
-    ];
-  }
+  const plan = planSpawn(program, resolved, args, env);
+  if (!plan.ok) return { code: null, output: plan.output, timedOut: false };
+  const cmd = plan.cmd;
   const proc = Bun.spawn(cmd, {
     cwd,
     env,
@@ -539,6 +568,7 @@ export const runSetupCommand: CommandRunner = async (
     stdout: "pipe",
     stderr: "pipe",
     windowsHide: true,
+    windowsVerbatimArguments: plan.windowsVerbatimArguments,
   });
   let timedOut = false;
   const timer = setTimeout(() => {

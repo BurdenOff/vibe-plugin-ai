@@ -10,6 +10,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -536,6 +537,78 @@ describe("LaneService.prune", () => {
     expect(res.removedRecords).toBe(2);
     expect(db.getById(old.id)).toBeNull();
     expect(db.getById(gone.id)).toBeNull();
+  });
+
+  it("marks a lane whose folder vanished while the agent runs missing first, and closes it only a day later", async () => {
+    const { svc, db } = await makeService({
+      env: { VIBE_AI_LANE_STALE_DAYS: "0" },
+    });
+    const lane = await svc.create({ repoPath: repo });
+    // Long after the lane's last change, its folder disappears (a removable
+    // disk is unplugged) and only the periodic prune sees it: no restart.
+    clock = new Date(Date.now() + 5 * DAY);
+    rmSync(lane.worktreePath, { recursive: true, force: true });
+
+    const preview = await svc.prune({ dryRun: true });
+    expect(preview.markedMissing).toEqual([lane.id]);
+    expect(preview.closedMissing).toEqual([]);
+    expect(db.getById(lane.id)?.status).toBe("active");
+
+    const first = await svc.prune();
+    expect(first.markedMissing).toEqual([lane.id]);
+    expect(first.closedMissing).toEqual([]);
+    expect(db.getById(lane.id)).toMatchObject({
+      status: "missing",
+      missingSince: clock.toISOString(),
+    });
+    expect(audit.filter((e) => e.event === "ai.lane.missing")).toHaveLength(1);
+    // Git still knows the worktree, so the lane works again if it returns.
+    expect(await git(["worktree", "list", "--porcelain"], repo)).toContain(
+      lane.branch,
+    );
+
+    // Twenty hours later it is still within the grace day.
+    clock = new Date(clock.getTime() + 20 * 60 * 60 * 1000);
+    const again = await svc.prune();
+    expect(again.markedMissing).toEqual([]);
+    expect(again.closedMissing).toEqual([]);
+    expect(db.getById(lane.id)?.status).toBe("missing");
+
+    // After a full day missing it is closed and Git forgets the worktree.
+    clock = new Date(clock.getTime() + 5 * 60 * 60 * 1000);
+    expect((await svc.prune()).closedMissing).toEqual([lane.id]);
+    expect(db.getById(lane.id)).toMatchObject({
+      status: "finished",
+      prunedReason: "missing",
+    });
+    expect(await git(["worktree", "list", "--porcelain"], repo)).not.toContain(
+      lane.branch,
+    );
+  });
+
+  it("brings a missing lane back when its folder returns within the day", async () => {
+    const { svc, db } = await makeService({
+      env: { VIBE_AI_LANE_STALE_DAYS: "0" },
+    });
+    const lane = await svc.create({ repoPath: repo });
+    const parked = `${lane.worktreePath}-unplugged`;
+    renameSync(lane.worktreePath, parked);
+    expect((await svc.prune()).markedMissing).toEqual([lane.id]);
+
+    renameSync(parked, lane.worktreePath);
+    clock = new Date(clock.getTime() + 2 * 60 * 60 * 1000);
+    const res = await svc.prune();
+    expect(res.closedMissing).toEqual([]);
+    expect(db.getById(lane.id)).toMatchObject({
+      status: "active",
+      missingSince: null,
+    });
+    // Git still treats it as a worktree.
+    expect(
+      (
+        await git(["rev-parse", "--abbrev-ref", "HEAD"], lane.worktreePath)
+      ).trim(),
+    ).toBe(lane.branch);
   });
 
   it("keeps finished records forever with VIBE_AI_LANE_HISTORY_DAYS=0", async () => {

@@ -24,6 +24,7 @@ import {
   normaliseSetupPath,
   outputTail,
   parseLaneSetup,
+  planSpawn,
   previewLaneSetup,
   readLaneSetup,
   removeSetupLinks,
@@ -423,6 +424,81 @@ describe("runSetupCommand", () => {
     setTimeout(() => abort.abort(), 100);
     const aborted = await p;
     expect(aborted.code).not.toBe(0);
+  });
+});
+
+describe("planSpawn", () => {
+  it("starts a normal program directly", () => {
+    expect(
+      planSpawn("git", "/usr/bin/git", ["status", "--short"], {}, "linux"),
+    ).toEqual({
+      ok: true,
+      cmd: ["/usr/bin/git", "status", "--short"],
+      windowsVerbatimArguments: false,
+    });
+    expect(
+      planSpawn("git", "C:\\Git\\cmd\\git.exe", ["status"], {}, "win32"),
+    ).toEqual({
+      ok: true,
+      cmd: ["C:\\Git\\cmd\\git.exe", "status"],
+      windowsVerbatimArguments: false,
+    });
+  });
+
+  it("starts a Windows batch file through cmd.exe with a verbatim command line", () => {
+    const plan = planSpawn(
+      "npm",
+      "C:\\Program Files\\nodejs\\npm.cmd",
+      ["install", "--prefer-offline", ""],
+      { ComSpec: "C:\\Windows\\system32\\cmd.exe" },
+      "win32",
+    );
+    // cmd.exe /s strips the outer quotes and runs the quoted path with its
+    // arguments; Bun must pass the line unchanged (no second quoting).
+    expect(plan).toEqual({
+      ok: true,
+      cmd: [
+        "C:\\Windows\\system32\\cmd.exe",
+        "/d",
+        "/s",
+        "/c",
+        '""C:\\Program Files\\nodejs\\npm.cmd" install --prefer-offline """',
+      ],
+      windowsVerbatimArguments: true,
+    });
+    const bat = planSpawn("build", "C:\\r\\build.BAT", ["all"], {}, "win32");
+    expect(bat).toEqual({
+      ok: true,
+      cmd: ["cmd.exe", "/d", "/s", "/c", '"C:\\r\\build.BAT all"'],
+      windowsVerbatimArguments: true,
+    });
+  });
+
+  it("refuses batch-file arguments cmd.exe would run as commands", () => {
+    for (const arg of [
+      "a&b",
+      "x|y",
+      "<in",
+      "%PATH%",
+      "!v!",
+      'q"',
+      "^",
+      "a\nb",
+    ]) {
+      const plan = planSpawn(
+        "npm",
+        "C:\\n\\npm.cmd",
+        ["run", arg],
+        {},
+        "win32",
+      );
+      expect(plan.ok).toBe(false);
+      if (!plan.ok) expect(plan.output).toContain("Call a script instead.");
+    }
+    // The same arguments are fine where no shell reads them.
+    expect(
+      planSpawn("npm", "/usr/bin/npm", ["run", "a&b"], {}, "linux").ok,
+    ).toBe(true);
   });
 });
 

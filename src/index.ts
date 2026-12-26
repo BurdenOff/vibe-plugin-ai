@@ -779,11 +779,12 @@ export const createPlugin: VibePluginFactory = (
             const pruned = await lanes.prune();
             if (
               pruned.finishedStale.length > 0 ||
+              pruned.markedMissing.length > 0 ||
               pruned.closedMissing.length > 0 ||
               pruned.removedRecords > 0
             ) {
               log.info(
-                `Lanes pruned: ${pruned.finishedStale.length} idle finished, ${pruned.closedMissing.length} missing closed, ${pruned.removedRecords} old records dropped, ${pruned.kept.length} idle kept with work`,
+                `Lanes pruned: ${pruned.finishedStale.length} idle finished, ${pruned.markedMissing.length} newly missing (closed after a day), ${pruned.closedMissing.length} missing closed, ${pruned.removedRecords} old records dropped, ${pruned.kept.length} idle kept with work`,
               );
             }
           } catch (err) {

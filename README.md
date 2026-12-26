@@ -260,7 +260,10 @@ to preview):
   uncommitted files and no commits missing elsewhere is finished: its folder
   is removed and its branch kept. A lane that holds work is never removed;
   it is reported as kept with the reason. `0` turns this off.
-- A lane whose folder has been gone for more than a day is closed.
+- A lane whose folder is gone is first marked missing, and closed only
+  after it has been missing for more than a day, so a lane on a removable or
+  network disk works again when the disk comes back. Git's worktree entry is
+  pruned only when the lane is closed.
 - Finished lanes leave the list after `VIBE_AI_LANE_HISTORY_DAYS` days
   (default 30; `0` keeps them).
 

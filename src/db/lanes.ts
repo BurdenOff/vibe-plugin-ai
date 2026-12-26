@@ -54,6 +54,13 @@ export interface LaneRecord {
   setup?: LaneSetupState | null;
   /** Why the lane was finished by the agent itself ("stale", "missing"). */
   prunedReason?: "stale" | "missing" | null;
+  /**
+   * When the agent first saw the lane's folder gone. Pruning closes a
+   * missing lane only a day after this, so a removable or network disk has
+   * time to come back. Absent on lanes marked missing by older builds,
+   * which fall back to `updatedAt`.
+   */
+  missingSince?: string | null;
 }
 
 export type CreateLaneRecordInput = Omit<
@@ -65,6 +72,7 @@ export type CreateLaneRecordInput = Omit<
   | "recovered"
   | "setup"
   | "prunedReason"
+  | "missingSince"
 > & { recovered?: boolean };
 
 const NAMESPACE = "ai:lanes";
@@ -143,6 +151,7 @@ export class LaneDatabase {
         | "finishedAt"
         | "setup"
         | "prunedReason"
+        | "missingSince"
       >
     >,
   ): Promise<LaneRecord | null> {
