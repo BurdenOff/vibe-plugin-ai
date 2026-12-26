@@ -47,7 +47,6 @@ import path from "node:path";
 import { isInside } from "./lanes.js";
 
 export const LANE_SETUP_FILE = ".vibe-worktree-setup";
-export const LANE_SETUP_COMMANDS_ENV = "VIBE_ALLOW_LANE_SETUP_COMMANDS";
 const MAX_STEPS = 50;
 const MAX_FILE_BYTES = 16 * 1024;
 const OUTPUT_TAIL_CHARS = 4000;
