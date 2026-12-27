@@ -369,6 +369,85 @@ Before a new lane is refused for the lane limit or low disk, the same
 pruning runs once to make room. Every prune that changes something is
 written to the audit log as `ai.lane.pruned`.
 
+#### Overlap warnings between lanes
+
+Separate worktrees stop two sessions from overwriting each other, but the
+clash only moves to merge time. The agent therefore compares the paths each
+active lane changed against the commit it started from (committed, staged,
+unstaged and new files) and lists, for every lane, the other lanes of the
+same repository that changed the same paths (`overlaps` on each item of
+`GET /api/ai/lanes`, or `GET /api/ai/lanes/overlaps`). Lanes are the same
+repository when their `origin` remote is the same after normalising
+(`git@host:Org/Repo.git` and `https://host/org/repo` match), or, without a
+remote, when they come from the same folder.
+
+- This check is always on and nothing leaves the machine.
+- Lock files (`bun.lock`, `package-lock.json`, `yarn.lock`, `go.sum`, ...)
+  and generated folders (`node_modules/`, `dist/`, `build/`,
+  `__generated__/`, ...) never count. Add your own patterns, one per line in
+  `.gitignore` style, to a `.vibe-overlap-ignore` file in the repository.
+- When Git cannot read a lane the answer says `unavailable`, never "no
+  overlap".
+
+**Across machines (opt-in per vibe).** When the vibe owner or an agent
+admin turns on "Warn about overlaps with other machines", the agent sends
+the workspace service, for each active lane of that vibe: the lane id and
+name, the branch, a repository key (SHA-256 of the normalised remote salted
+with the workspace), the base commit and up to 500 changed paths. Never file
+contents, diffs or the remote URL. It sends only when that set changes,
+plus a heartbeat every 60 seconds, at most one report every 5 seconds, 20
+lanes and 64 KB per report; larger reports are cut and marked partial. The
+service keeps reports for about two minutes and tells each lane who else
+touches its files. `GET /api/ai/lanes/tracking` shows the state (`off`,
+`on`, `unavailable`, `agent-too-old`).
+
+#### Linking commits to AI sessions
+
+When the vibe owner or an agent admin turns on "Link commits to AI
+sessions", the agent looks at each lane's HEAD every 10 seconds (it never
+installs a Git hook, so tracing can never block or slow a commit) and adds a
+Git note under `refs/notes/vibecontrols` to each new commit:
+
+```json
+{
+  "version": "0.1.0",
+  "timestamp": "...",
+  "vcs": { "type": "git", "revision": "<sha>" },
+  "tool": { "name": "vibecontrols", "version": "..." },
+  "contributor": { "type": "ai", "model_id": "<model>" },
+  "metadata": {
+    "vibecontrols": {
+      "session_id": "...",
+      "lane_id": "...",
+      "agent_id": "...",
+      "vibe_id": "...",
+      "harness": "claude",
+      "committed_at": "..."
+    }
+  }
+}
+```
+
+The shape follows the draft [Agent Trace](https://agent-trace.dev) format
+0.1.0. A note holds only opaque ids, the harness, the model and the time:
+never prompt text, code, user or machine names. Read one with
+`git notes --ref=vibecontrols show <sha>`.
+
+- The agent adds `refs/notes/vibecontrols` to `notes.rewriteRef`, so a local
+  `git commit --amend` or `git rebase` carries the note to the new commit.
+- Notes are never pushed by the agent on its own. To share them, use
+  `POST /api/ai/lanes/:id/push-trace-notes` (`{"remote":"origin"}`), the
+  "Push trace notes" action in the app.
+- The agent also reports each traced commit (ids only) to the workspace
+  service so the app and the VS Code extension can open the session behind
+  a commit for people who may see it.
+- At most 2,000 commits per agent per day are traced; the rest are counted
+  as skipped. A failed note or report is logged and retried once; the
+  commit is never changed.
+- Commits made outside a lane, by an older agent, or rewritten on the
+  server (squash merges, rebase merges on GitHub) have no note and show as
+  unknown.
+
 ## Requirements
 
 - VibeControls Agent >= 1.1.0
