@@ -19,6 +19,7 @@ interface RoutesApp {
 interface TestPlugin {
   createRoutes: (deps: unknown) => RoutesApp;
   onServerStart?: (app: unknown, hostServices: unknown) => Promise<void>;
+  onServerReady?: (app: unknown, hostServices: unknown) => void;
   onServerStop?: () => Promise<void> | void;
 }
 
@@ -176,5 +177,69 @@ describe("routes built more than once share hydrated tables (BOFF-23750)", () =>
     await new Promise((r) => setTimeout(r, 10));
     const prompts = await json<{ total: number }>(rebuilt, "/prompts");
     expect(prompts.total).toBe(1);
+  });
+});
+
+/**
+ * BOFF-33909: a live install or update starts the new instance
+ * (onServerStart, then onServerReady) before the agent rebuilds its routers,
+ * and a failed update starts the stopped instance again. onServerReady used
+ * to throw "QueueDatabase accessed before onServerStart hydrated storage",
+ * so the agent reported the update as failed although it was applied.
+ */
+describe("started before its routes are built (BOFF-33909)", () => {
+  async function writePrompt(storage: StorageProvider): Promise<void> {
+    const first = await boot(storage);
+    await json(first.mainRouter, "/prompts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "Ship",
+        content: "Ship it",
+        category: "GENERAL",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    await first.plugin.onServerStop?.();
+  }
+
+  it("a hot-swapped instance starts, then serves the stored records", async () => {
+    const storage = createMockStorage();
+    await writePrompt(storage);
+
+    // The agent's live update order: start, ready, then rebuild routers.
+    const plugin = createPlugin({
+      name: "test",
+      dataDir: tmpdir(),
+    }) as unknown as TestPlugin;
+    const hostServices = hostServicesFor(storage);
+    await plugin.onServerStart?.({}, hostServices);
+    expect(() => plugin.onServerReady?.({}, hostServices)).not.toThrow();
+
+    const router = plugin.createRoutes({ hostServices });
+    const prompts = await json<{ total: number }>(router, "/prompts");
+    expect(prompts.total).toBe(1);
+    await plugin.onServerStop?.();
+  });
+
+  it("a stopped instance can be started again (failed update keeps the old copy)", async () => {
+    const storage = createMockStorage();
+    await writePrompt(storage);
+
+    const { plugin, mainRouter } = await boot(storage);
+    const hostServices = hostServicesFor(storage);
+    await plugin.onServerStop?.();
+    await plugin.onServerStart?.({}, hostServices);
+    expect(() => plugin.onServerReady?.({}, hostServices)).not.toThrow();
+
+    // The router built by the agent after the restart reads the tables
+    // this start opened and hydrated.
+    const rebuilt = plugin.createRoutes({ hostServices });
+    for (const router of [rebuilt]) {
+      const prompts = await json<{ total: number }>(router, "/prompts");
+      expect(prompts.total).toBe(1);
+    }
+    expect(mainRouter).toBeDefined();
+    await plugin.onServerStop?.();
   });
 });
