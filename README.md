@@ -212,6 +212,40 @@ the AI sessions on this agent cost for each pull request they produced.
 - There is no per-person view. Nothing is sent to the VibeControls service:
   the report is computed when you ask for it, and holds no message text.
 
+### AI tool posture (shared only with the owner's consent)
+
+When the agent's owner turns on "Share AI tool posture with this workspace"
+in the web app, the plugin reports which coding agents and MCP servers the
+machine is configured with, so security readers can see them under the
+Security tab ("AI tools"). It is off by default. Turning it off deletes the
+snapshot and its findings in the workspace.
+
+- Read: the user configuration of Claude Code (`~/.claude.json`,
+  `~/.claude/settings.json`, or `CLAUDE_CONFIG_DIR`), Codex CLI
+  (`~/.codex/config.toml`, or `CODEX_HOME`), Gemini CLI
+  (`~/.gemini/settings.json`) and GitHub Copilot CLI (`~/.copilot/` or
+  `$XDG_CONFIG_HOME/.copilot/`), plus `.mcp.json`, `.claude/settings.json`,
+  `.codex/config.toml` and `.gemini/settings.json` in the folders of the vibes
+  attached to this agent. The same home-relative locations are used on
+  Linux, Windows and macOS. The version comes from `<cli> --version`.
+- Sent, and nothing else: harness and version; default autonomy (ask, edits,
+  full); MCP server name and transport; for servers started through npx,
+  bunx, pnpm dlx or uvx, the package name when it matches registry grammar
+  and whether its version is pinned; user file or repository file, with the
+  path inside the repository. Environment values, headers, URLs, hosts,
+  arguments and commands are read only to classify a server and never leave
+  the machine. Values that look like credentials are removed, and the report
+  is capped at 200 servers and 64 KB.
+- A file that cannot be read or parsed marks that harness `PARSE_ERROR`, and
+  a harness without a file or CLI is `NOT_INSTALLED`: neither is shown as
+  clean.
+- It runs when the agent starts, every six hours, and on "Check now" (at most
+  once every five minutes). It asks the workspace first and reads nothing
+  while sharing is off.
+- `GET /api/ai/posture` shows the outcome of the last check and exactly what
+  it sent; the agent log has the same payload. `POST /api/ai/posture/check`
+  runs a check.
+
 ### Lanes: one Git worktree per session
 
 Two AI sessions that share a folder overwrite each other's files. A lane
