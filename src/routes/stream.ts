@@ -32,6 +32,75 @@ import {
   type ActivityReporter,
 } from "../services/activity-events.js";
 
+interface StreamChunk {
+  type: string;
+  content: string;
+}
+
+/**
+ * The two shapes of `streamPrompt` the route accepts. Every released provider
+ * plugin implements the plugin SDK's callback form, which resolves with the
+ * full response and reports chunks through `onChunk`; the route used to call
+ * only the older iterator form, so `POST /sessions/:id/stream` ended with
+ * "iterable should have an iterator symbol" for every provider (BOFF-33913).
+ */
+export type ProviderStreamPrompt = (
+  sessionId: string,
+  prompt: string,
+  contexts?: unknown[],
+  onChunk?: (chunk: StreamChunk) => void,
+) => AsyncIterable<StreamChunk> | Promise<unknown>;
+
+function isAsyncIterable(value: unknown): value is AsyncIterable<StreamChunk> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof (value as { [Symbol.asyncIterator]?: unknown })[
+      Symbol.asyncIterator
+    ] === "function"
+  );
+}
+
+/**
+ * Run one provider stream in either shape, forwarding text chunks as they
+ * arrive. Returns the full reply. `done` and `error` chunks are not
+ * forwarded: the route sends its own `done` event, and a failed stream
+ * rejects, which the route reports as one `error` event.
+ */
+export async function runProviderStream(
+  streamPrompt: ProviderStreamPrompt,
+  sessionId: string,
+  prompt: string,
+  contexts: unknown[] | undefined,
+  forward: (chunk: StreamChunk) => void,
+): Promise<string> {
+  const collected: string[] = [];
+  const onChunk = (chunk: StreamChunk) => {
+    if (!chunk || chunk.type === "done" || chunk.type === "error") return;
+    if (typeof chunk.content === "string" && chunk.type === "text") {
+      collected.push(chunk.content);
+    }
+    forward(chunk);
+  };
+  const result = streamPrompt(sessionId, prompt, contexts, onChunk);
+  if (isAsyncIterable(result)) {
+    for await (const chunk of result) {
+      if (chunk.type === "done" || chunk.type === "error") continue;
+      collected.push(chunk.content);
+      forward(chunk);
+    }
+    return collected.join("");
+  }
+  const response = await result;
+  const streamed = collected.join("");
+  if (streamed) return streamed;
+  const content =
+    response !== null && typeof response === "object"
+      ? (response as { content?: unknown }).content
+      : undefined;
+  return typeof content === "string" ? content : "";
+}
+
 export interface StreamRouteDeps {
   sessionDb: SessionDatabase;
   logDb: LogDatabase;
@@ -64,11 +133,7 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
 
           const provider = getAIProvider(session.agentType) as
             | (PermissionAwareProvider & {
-                streamPrompt?: (
-                  sessionId: string,
-                  prompt: string,
-                  contexts?: unknown[],
-                ) => AsyncIterable<{ type: string; content: string }>;
+                streamPrompt?: ProviderStreamPrompt;
                 sendPrompt?: (
                   sessionId: string,
                   prompt: string,
@@ -212,7 +277,6 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
             const stream = new ReadableStream({
               async start(controller) {
                 const encoder = new TextEncoder();
-                const collected: string[] = [];
 
                 const sendEvent = (event: string, data: unknown) => {
                   controller.enqueue(
@@ -223,35 +287,49 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
                 };
 
                 try {
-                  let iterable: AsyncIterable<{
-                    type: string;
-                    content: string;
-                  }>;
+                  const forward = (chunk: StreamChunk) =>
+                    sendEvent("chunk", {
+                      type: chunk.type,
+                      content: chunk.content,
+                    });
+                  let fullContent: string;
+                  let forwarded = false;
+                  const forwardOnce = (chunk: StreamChunk) => {
+                    forwarded = true;
+                    forward(chunk);
+                  };
                   try {
-                    iterable = streamPrompt(sessionId, prompt, contexts);
+                    fullContent = await runProviderStream(
+                      streamPrompt,
+                      sessionId,
+                      prompt,
+                      contexts,
+                      forwardOnce,
+                    );
                   } catch (firstErr) {
                     const errMsg =
                       firstErr instanceof Error ? firstErr.message : "";
+                    // A provider that lost its in-memory session (agent
+                    // restart) says "not found": recreate it and try once
+                    // more, unless part of the reply was already sent.
                     if (
-                      errMsg.includes("not found") ||
-                      errMsg.includes("Not found")
+                      !forwarded &&
+                      (errMsg.includes("not found") ||
+                        errMsg.includes("Not found"))
                     ) {
                       await ensureProviderSession();
-                      iterable = streamPrompt(sessionId, prompt, contexts);
+                      fullContent = await runProviderStream(
+                        streamPrompt,
+                        sessionId,
+                        prompt,
+                        contexts,
+                        forward,
+                      );
                     } else {
                       throw firstErr;
                     }
                   }
 
-                  for await (const chunk of iterable) {
-                    collected.push(chunk.content);
-                    sendEvent("chunk", {
-                      type: chunk.type,
-                      content: chunk.content,
-                    });
-                  }
-
-                  const fullContent = collected.join("");
                   sessionDb.update(sessionId, { status: "active" });
 
                   logDb.append({
