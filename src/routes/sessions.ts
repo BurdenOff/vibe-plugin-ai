@@ -913,14 +913,24 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
           const runProvider = async (
             append?: (text: string) => void,
           ): Promise<unknown> => {
+            // Remember whether part of a background reply was already handed
+            // on: a retry then would write the reply a second time after the
+            // first part, so it is not retried (same rule as the stream route).
+            let appended = false;
+            const track = append
+              ? (text: string) => {
+                  if (text) appended = true;
+                  append(text);
+                }
+              : undefined;
             try {
-              return await callProvider(append);
+              return await callProvider(track);
             } catch (firstErr) {
               // If session not found in provider (lost after restart), re-create and retry
               const errMsg = firstErr instanceof Error ? firstErr.message : "";
               if (
-                errMsg.includes("not found") ||
-                errMsg.includes("Not found")
+                !appended &&
+                (errMsg.includes("not found") || errMsg.includes("Not found"))
               ) {
                 await ensureProviderSession();
                 return await callProvider(append);

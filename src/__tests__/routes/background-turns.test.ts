@@ -201,6 +201,31 @@ describe("background chat turns (BOFF-36183)", () => {
     expect(created).toBe(1);
   });
 
+  it("does not retry after part of the reply was written", async () => {
+    let calls = 0;
+    const provider = {
+      createSession: async () => {},
+      sendPrompt: async () => ({ content: "unused" }),
+      streamPrompt: async (
+        _id: string,
+        _prompt: string,
+        _ctx: unknown,
+        onChunk?: (c: Chunk) => void,
+      ) => {
+        calls += 1;
+        onChunk?.({ type: "text", content: "first part " });
+        throw new Error("Session not found");
+      },
+    };
+    const { app, session, replyTurns } = await setup(provider);
+    await send(app, session.id, { prompt: "x", background: true });
+    while (replyTurns.activeTurnId(session.id)) await Bun.sleep(1);
+    const turn = await get(app, `/sessions/${session.id}/turns/turn-1`);
+    expect(calls).toBe(1);
+    expect(turn.json.status).toBe("failed");
+    expect(turn.json.text).toBe("first part ");
+  });
+
   it("keeps the present answer when background is not asked for", async () => {
     const provider = {
       sendPrompt: async () => ({ content: "sync reply", model: "m3" }),
