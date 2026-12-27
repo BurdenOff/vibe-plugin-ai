@@ -464,6 +464,18 @@ const AI_ENDPOINTS: EndpointDescriptor[] = [
     description:
       "Estimated AI cost per pull request by harness and model (vibeId, days, minMerged)",
   },
+  {
+    method: "GET",
+    path: "/api/ai/posture",
+    description:
+      "AI tool posture: outcome of the last check and exactly what it sent to the workspace",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/posture/check",
+    description:
+      "Check AI tool posture now (only while the owner shares it; at most once per 5 minutes)",
+  },
 
   // Instruction Files
   {

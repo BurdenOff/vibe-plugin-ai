@@ -45,6 +45,8 @@ import { ActivityReporter } from "./services/activity-events.js";
 import { ProviderPauses } from "./services/provider-limits.js";
 import { createSearchRoutes } from "./routes/search.js";
 import { createExportRoutes } from "./routes/export.js";
+import { createPostureRoutes } from "./routes/posture.js";
+import { AiPostureReporter } from "./services/ai-posture/reporter.js";
 import { createRunRoutes } from "./routes/run.js";
 import {
   runAiRunViaAgent,
@@ -470,6 +472,8 @@ export const createPlugin: VibePluginFactory = (
   let sessionGitDb: SessionGitDatabase | null = null;
   let gitTracker: SessionGitTracker | null = null;
   let queueProcessor: QueueProcessor | null = null;
+  // AI tool posture (BOFF-23757): reports only while the owner shares it.
+  let postureReporter: AiPostureReporter | null = null;
   // Providers whose usage limit is used up (BOFF-23759), shared by the
   // queue processor and the queue routes of this profile.
   const providerPauses = new ProviderPauses();
@@ -819,6 +823,12 @@ export const createPlugin: VibePluginFactory = (
         lanePruneTimer.unref?.();
       }
 
+      // AI tool posture (BOFF-23757): asks the workspace whether the owner
+      // shares posture, now and every six hours; reads nothing while not.
+      postureReporter?.stop();
+      postureReporter = new AiPostureReporter(hs);
+      postureReporter.start();
+
       log.info("AI orchestration hub started — all databases hydrated");
     },
     onShutdown: () => {
@@ -865,6 +875,8 @@ export const createPlugin: VibePluginFactory = (
         clearInterval(lanePruneTimer);
         lanePruneTimer = null;
       }
+      postureReporter?.stop();
+      postureReporter = null;
       if (laneService) {
         // Stop setup commands with the agent; the lane records them as
         // stopped on the next start.
@@ -1007,6 +1019,7 @@ export const createPlugin: VibePluginFactory = (
           sessionDb: getSessionDb(),
           getAIProvider,
         }),
+        createPostureRoutes(() => postureReporter),
         createExportRoutes({
           sessionDb: getSessionDb(),
           logDb: getLogDb(),
