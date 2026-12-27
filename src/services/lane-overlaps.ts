@@ -303,6 +303,15 @@ export function computeOverlaps(
  * over-long entries, no duplicates, ignored paths removed, sorted, cut to
  * {@link OVERLAP_LIMITS.maxPaths}.
  */
+/** True when the path holds a C0 control character or DEL. */
+function hasControlChar(path: string): boolean {
+  for (let i = 0; i < path.length; i++) {
+    const code = path.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 export function prepareOverlapPaths(
   paths: readonly string[],
   ignore: PathMatcher,
@@ -311,6 +320,11 @@ export function prepareOverlapPaths(
   for (const raw of paths) {
     const p = raw.replace(/\\/g, "/").replace(/\/$/, "");
     if (!p || p.length > OVERLAP_LIMITS.maxPathLength) continue;
+    // The service refuses a report whose paths hold control characters
+    // (tab, newline and the like), so one oddly named file would leave the
+    // remote overlap check unavailable for every lane of this agent. Such a
+    // path is left out instead; the other paths are still compared.
+    if (hasControlChar(p)) continue;
     if (ignore(p)) continue;
     seen.add(p);
   }

@@ -147,6 +147,14 @@ describe("prepareOverlapPaths", () => {
     expect(r.paths).toHaveLength(OVERLAP_LIMITS.maxPaths);
     expect(r.partial).toBe(true);
   });
+
+  it("leaves out paths with control characters and keeps the rest", () => {
+    const r = prepareOverlapPaths(
+      ["README.md", "notes\tdraft.md", "line\nbreak.md", "del\u007f.md"],
+      () => false,
+    );
+    expect(r).toEqual({ paths: ["README.md"], partial: false });
+  });
 });
 
 describe("computeOverlaps", () => {
