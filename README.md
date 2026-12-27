@@ -399,7 +399,9 @@ plus a heartbeat every 60 seconds, at most one report every 5 seconds, 20
 lanes and 60 KB per report; larger reports are cut and marked partial. The
 service keeps reports for about two minutes and tells each lane who else
 touches its files. `GET /api/ai/lanes/tracking` shows the state (`off`,
-`on`, `unavailable`, `agent-too-old`).
+`on`, `unavailable`, `agent-too-old`). When Git cannot read an opted-in lane,
+that lane is listed in `unavailableLanes` and the state is `unavailable`,
+never `on`: other machines cannot compare with it until it reads again.
 
 #### Linking commits to AI sessions
 
@@ -433,8 +435,16 @@ The shape follows the draft [Agent Trace](https://agent-trace.dev) format
 never prompt text, code, user or machine names. Read one with
 `git notes --ref=vibecontrols show <sha>`.
 
+- Only commits made in the lane are traced: the lane's own first-parent line,
+  without merge commits and without anything another local branch, a
+  remote-tracking branch or a tag already has. Commits brought in by merging
+  or rebasing onto main, or from a colleague's branch, get no note and stay
+  unknown.
 - The agent adds `refs/notes/vibecontrols` to `notes.rewriteRef`, so a local
-  `git commit --amend` or `git rebase` carries the note to the new commit.
+  `git commit --amend` or `git rebase` carries the note to the new commit. On
+  its next look the agent rewrites that copied note for the new commit and
+  reports the new commit, so the lookup finds it. When many commits arrive at
+  once, the oldest 100 are traced first and the rest on the next looks.
 - Notes are never pushed by the agent on its own. To share them, use
   `POST /api/ai/lanes/:id/push-trace-notes` (`{"remote":"origin"}`), the
   "Push trace notes" action in the app.

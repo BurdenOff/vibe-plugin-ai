@@ -29,7 +29,11 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { LaneDatabase, LaneRecord } from "../db/lanes.js";
 import type { SessionDatabase } from "../db/sessions.js";
-import { TRACE_NOTES_REF, formatTraceNote } from "./commit-trace-format.js";
+import {
+  TRACE_NOTES_REF,
+  formatTraceNote,
+  parseTraceNote,
+} from "./commit-trace-format.js";
 import {
   DEFAULT_OVERLAP_IGNORE,
   OVERLAP_IGNORE_FILE,
@@ -142,16 +146,12 @@ export class LaneInspector {
   async changedPaths(lane: LaneRecord): Promise<string[] | null> {
     if (lane.status !== "active" || !existsSync(lane.worktreePath)) return null;
     const out = new Set<string>();
-    if (lane.baseSha) {
+    const base = lane.baseSha ?? "HEAD";
+    // The working tree and the index are read separately: a file that is
+    // staged but restored on disk differs from the base only in the index.
+    for (const extra of [[], ["--cached"]]) {
       const diff = await this.git(
-        ["diff", "--name-only", "-z", "--no-renames", lane.baseSha],
-        lane.worktreePath,
-      );
-      if (diff.code !== 0) return null;
-      for (const p of diff.stdout.split("\0")) if (p) out.add(p);
-    } else {
-      const diff = await this.git(
-        ["diff", "--name-only", "-z", "--no-renames", "HEAD"],
+        ["diff", ...extra, "--name-only", "-z", "--no-renames", base],
         lane.worktreePath,
       );
       if (diff.code !== 0) return null;
@@ -352,6 +352,12 @@ export interface TrackerStatus {
   reportedLanes: string[];
   /** Reported lanes whose path list was cut at a limit. */
   partialLanes: string[];
+  /**
+   * Opted-in lanes whose changes Git could not read on the last pass. They
+   * are not reported, so other machines cannot compare with them; the
+   * overall state is then "unavailable", never "on".
+   */
+  unavailableLanes: string[];
   commitTrace: {
     /** Lanes whose commits are traced. */
     lanes: string[];
@@ -409,6 +415,7 @@ export class LaneTracker {
     lastReportAt: null,
     reportedLanes: [],
     partialLanes: [],
+    unavailableLanes: [],
     commitTrace: {
       lanes: [],
       tracedToday: 0,
@@ -445,6 +452,7 @@ export class LaneTracker {
       ...this.status,
       reportedLanes: [...this.status.reportedLanes],
       partialLanes: [...this.status.partialLanes],
+      unavailableLanes: [...this.status.unavailableLanes],
       commitTrace: {
         ...this.status.commitTrace,
         lanes: [...this.status.commitTrace.lanes],
@@ -580,6 +588,7 @@ export class LaneTracker {
       this.status.remoteOverlap = "off";
       this.status.reportedLanes = [];
       this.status.partialLanes = [];
+      this.status.unavailableLanes = [];
       return;
     }
     const t = this.now().getTime();
@@ -587,14 +596,21 @@ export class LaneTracker {
 
     const changed: OverlapReportLane[] = [];
     const current: string[] = [];
+    const unreadable: string[] = [];
     for (const lane of sharing.slice(0, OVERLAP_LIMITS.maxLanesPerAgent)) {
       const vibe = settings.vibes[lane.vibeId as string];
       const [paths, remote] = await Promise.all([
         this.inspector.changedPaths(lane),
         this.inspector.normalisedRemote(lane),
       ]);
+      if (!paths) {
+        // Git could not read the lane: say so instead of letting its last
+        // report expire into a silent "no overlap".
+        unreadable.push(lane.id);
+        continue;
+      }
       // Without a remote there is nothing to compare with other machines.
-      if (!paths || !remote) continue;
+      if (!remote) continue;
       const ignore = compileIgnore([
         ...DEFAULT_OVERLAP_IGNORE,
         ...this.inspector.repoIgnore(lane),
@@ -619,8 +635,11 @@ export class LaneTracker {
         partial: prepared.partial,
       });
     }
+    this.status.unavailableLanes = unreadable;
+    const stateAfter = (): RemoteOverlapState =>
+      unreadable.length > 0 ? "unavailable" : sharing.length > 0 ? "on" : "off";
     if (changed.length === 0 && this.pendingEnded.size === 0) {
-      this.status.remoteOverlap = "on";
+      this.status.remoteOverlap = stateAfter();
       return;
     }
     const fitted = fitReport(changed, [...this.pendingEnded]);
@@ -641,7 +660,7 @@ export class LaneTracker {
       });
     }
     for (const id of fitted.ended) this.pendingEnded.delete(id);
-    this.status.remoteOverlap = sharing.length > 0 ? "on" : "off";
+    this.status.remoteOverlap = stateAfter();
     this.status.lastReportAt = this.now().toISOString();
     this.status.reportedLanes = current;
     this.status.partialLanes = fitted.lanes
@@ -714,32 +733,13 @@ export class LaneTracker {
       await this.ensureRewriteRef(lane);
       state.rewriteRefSet = true;
     }
-    const range = state.lastHead
-      ? [`${state.lastHead}..${head}`]
-      : [head, "--max-count=1"];
-    const list = await this.git(
-      [
-        "rev-list",
-        "--reverse",
-        `--max-count=${COMMITS_PER_TICK}`,
-        "--format=%H %cI",
-        ...range,
-      ],
-      lane.worktreePath,
-    );
-    if (list.code !== 0) {
-      // The old head is gone (rebase, reset): start again from the new one.
+    const commits = await this.laneCommits(lane, state.lastHead, head);
+    if (commits === null) {
+      // Git cannot list the lane's commits at all: start again from HEAD
+      // so the next commits are still traced.
       state.lastHead = head;
       return [];
     }
-    const commits = list.stdout
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => /^[0-9a-f]{40,64} \S+$/.test(l))
-      .map((l) => {
-        const [sha, committedAt] = l.split(" ");
-        return { sha: sha as string, committedAt: committedAt as string };
-      });
     const session = this.sessionDb.getById(lane.sessionId);
     const harness = session?.agentType ?? "unknown";
     const modelRaw = session?.config?.["model"];
@@ -763,22 +763,11 @@ export class LaneTracker {
         tracedAt: this.now().toISOString(),
         toolVersion: this.toolVersion,
       });
-      // `add` without -f refuses an existing note: a commit noted before is
-      // left as it is and not reported twice.
-      const add = await this.git(
-        ["notes", `--ref=${TRACE_NOTES_REF}`, "add", "-m", note, c.sha],
-        lane.worktreePath,
-      );
-      if (add.code !== 0) {
-        if (/already exist/i.test(add.stderr)) continue;
-        const retry = await this.git(
-          ["notes", `--ref=${TRACE_NOTES_REF}`, "add", "-m", note, c.sha],
-          lane.worktreePath,
-        );
-        if (retry.code !== 0) {
-          this.status.commitTrace.lastError = retry.stderr.trim().slice(0, 300);
-          continue;
-        }
+      const written = await this.writeNote(lane, c.sha, note);
+      if (written === "skip") continue;
+      if (written === "failed") {
+        // Retried once; the commit itself is never touched.
+        if ((await this.writeNote(lane, c.sha, note)) !== "written") continue;
       }
       this.tracedToday++;
       out.push({
@@ -792,10 +781,109 @@ export class LaneTracker {
         committedAt: c.committedAt,
       });
     }
-    // Commits cut by the per-tick limit are read on the next tick.
+    // Commits past the per-tick limit are read on the next tick: the
+    // list is oldest first, so the next look starts after the last one done.
     const last = commits.length > 0 ? commits[commits.length - 1]?.sha : null;
     state.lastHead = commits.length >= COMMITS_PER_TICK && last ? last : head;
     return out;
+  }
+
+  /**
+   * The commits made in this lane since `since`, oldest first, at most
+   * {@link COMMITS_PER_TICK}. Only commits on the lane's own first-parent
+   * line count: merge commits, the second parents of a merge, and anything
+   * reachable from another local branch, a remote-tracking branch or a tag
+   * (main, a colleague's branch, commits brought in by a rebase onto main)
+   * are not this session's work and are left without a trace. The lane's
+   * own branch and its remote twin are kept in, so pushing the lane does
+   * not hide its commits. Null when Git cannot list them.
+   */
+  private async laneCommits(
+    lane: LaneRecord,
+    since: string | null,
+    head: string,
+  ): Promise<Array<{ sha: string; committedAt: string }> | null> {
+    const exclude = (from: string | null): string[] => [
+      "--first-parent",
+      "--no-merges",
+      "--format=%H %cI",
+      head,
+      ...(from ? [`^${from}`] : []),
+      "--not",
+      `--exclude=${lane.branch}`,
+      "--branches",
+      `--exclude=*/${lane.branch}`,
+      "--remotes",
+      "--tags",
+    ];
+    let list = await this.git(
+      ["rev-list", ...exclude(since)],
+      lane.worktreePath,
+    );
+    if (list.code !== 0 && since && since !== lane.baseSha) {
+      // The old head is gone (gc after a rebase or reset): look again from
+      // the lane's base, where commits noted before are skipped.
+      list = await this.git(
+        ["rev-list", ...exclude(lane.baseSha)],
+        lane.worktreePath,
+      );
+    }
+    if (list.code !== 0) return null;
+    const all = list.stdout
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => /^[0-9a-f]{40,64} \S+$/.test(l))
+      .map((l) => {
+        const [sha, committedAt] = l.split(" ");
+        return { sha: sha as string, committedAt: committedAt as string };
+      });
+    // rev-list lists newest first; `--reverse` with `--max-count` would
+    // keep the newest commits, so the oldest are taken here instead.
+    all.reverse();
+    if (!since && !lane.baseSha) return all.slice(-1);
+    return all.slice(0, COMMITS_PER_TICK);
+  }
+
+  /**
+   * Write the trace note of one commit.
+   *
+   * - A commit without a note gets one ("written").
+   * - A note this plugin wrote for the same commit means it was traced
+   *   before: left alone and not reported again ("skip").
+   * - A note that names another commit was copied by Git's notes rewrite
+   *   (amend or rebase of a traced commit). It is replaced by a note for
+   *   the new commit, which is then reported ("written").
+   * - A note someone else wrote is never overwritten ("skip").
+   */
+  private async writeNote(
+    lane: LaneRecord,
+    sha: string,
+    note: string,
+  ): Promise<"written" | "skip" | "failed"> {
+    const add = await this.git(
+      ["notes", `--ref=${TRACE_NOTES_REF}`, "add", "-m", note, sha],
+      lane.worktreePath,
+    );
+    if (add.code === 0) return "written";
+    // Git says "Found existing notes for object ..." (older versions:
+    // "... already exists").
+    if (!/existing notes|already exist/i.test(add.stderr)) {
+      this.status.commitTrace.lastError = add.stderr.trim().slice(0, 300);
+      return "failed";
+    }
+    const shown = await this.git(
+      ["notes", `--ref=${TRACE_NOTES_REF}`, "show", sha],
+      lane.worktreePath,
+    );
+    const existing = shown.code === 0 ? parseTraceNote(shown.stdout) : null;
+    if (!existing || existing.sha === sha) return "skip";
+    const force = await this.git(
+      ["notes", `--ref=${TRACE_NOTES_REF}`, "add", "-f", "-m", note, sha],
+      lane.worktreePath,
+    );
+    if (force.code === 0) return "written";
+    this.status.commitTrace.lastError = force.stderr.trim().slice(0, 300);
+    return "failed";
   }
 
   /**

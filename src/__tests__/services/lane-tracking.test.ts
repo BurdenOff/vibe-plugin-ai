@@ -407,6 +407,38 @@ describe("LaneTracker overlap reports", () => {
     expect(offline.sent).toHaveLength(0);
   });
 
+  it("counts a file that is staged but restored on disk", async () => {
+    const a = await lane("A");
+    edit(a, "src/staged.ts", "new\n");
+    await git(["add", "src/staged.ts"], a.worktreePath);
+    await git(["rm", "-q", "--cached", "README.md"], a.worktreePath);
+    const inspector = new LaneInspector();
+    const paths = await inspector.changedPaths(a);
+    expect(paths).toContain("src/staged.ts");
+    // README.md is still on disk unchanged but removed from the index.
+    expect(paths).toContain("README.md");
+  });
+
+  it("says unavailable for an opted-in lane Git cannot read", async () => {
+    const a = await lane("A");
+    edit(a, "README.md");
+    const { bridge } = fakeBridge({
+      settings: settingsFor({ "vibe-1": { overlapSharing: true } }),
+    });
+    const inspector = new LaneInspector();
+    inspector.changedPaths = async () => null;
+    const tracker = new LaneTracker({
+      laneDb,
+      sessionDb,
+      inspector,
+      bridge: () => bridge,
+    });
+    await tracker.tick();
+    const status = tracker.getStatus();
+    expect(status.remoteOverlap).toBe("unavailable");
+    expect(status.unavailableLanes).toEqual([a.id]);
+  });
+
   it("is off with no lanes, and throws never", async () => {
     const { bridge, sent } = fakeBridge({ settings: settingsFor({}) });
     const tracker = new LaneTracker({
@@ -507,21 +539,169 @@ describe("LaneTracker commit traces", () => {
       a.worktreePath,
     );
     const amended = await git(["rev-parse", "HEAD"], a.worktreePath);
+    // Git copied the old note, which still names the old commit.
     expect(
       parseTraceNote(
         await git(
           ["notes", `--ref=${TRACE_NOTES_REF}`, "show", amended],
           a.worktreePath,
         ),
-      )?.sessionId,
-    ).toBe(a.sessionId ?? "missing");
-    // The amended commit already has its note: no duplicate report.
+      )?.sha,
+    ).toBe(sha);
+    // The next look rewrites it for the amended commit and reports that.
+    t += 10_000;
+    await tracker.tick();
+    const amendedNote = parseTraceNote(
+      await git(
+        ["notes", `--ref=${TRACE_NOTES_REF}`, "show", amended],
+        a.worktreePath,
+      ),
+    );
+    expect(amendedNote).toMatchObject({ sha: amended, sessionId: a.sessionId });
+    const after = sent.filter(
+      (s) => s.command === TRACKING_COMMANDS.commitReport,
+    );
+    expect(after).toHaveLength(2);
+    expect(
+      (after[1]?.payload as { commits: Array<{ sha: string }> }).commits.map(
+        (c) => c.sha,
+      ),
+    ).toEqual([amended]);
+    // Looking again sends nothing new.
     t += 10_000;
     await tracker.tick();
     expect(
       sent.filter((s) => s.command === TRACKING_COMMANDS.commitReport),
-    ).toHaveLength(1);
+    ).toHaveLength(2);
   });
+
+  it("traces a rebased lane commit, never the main commits it was rebased onto", async () => {
+    const a = await lane("A");
+    const { bridge, sent } = fakeBridge({
+      settings: settingsFor({ "vibe-1": { commitTrace: true } }),
+    });
+    const tracker = new LaneTracker({
+      laneDb,
+      sessionDb,
+      bridge: () => bridge,
+    });
+    edit(a, "lane.ts");
+    await git(["add", "."], a.worktreePath);
+    await git(["commit", "-q", "-m", "lane work"], a.worktreePath);
+    await tracker.tick();
+    writeFileSync(path.join(repo, "main.txt"), "main\n");
+    await git(["add", "."], repo);
+    await git(["commit", "-q", "-m", "main moves on"], repo);
+    const mainSha = await git(["rev-parse", "HEAD"], repo);
+    await git(["rebase", "-q", "main"], a.worktreePath);
+    const rebased = await git(["rev-parse", "HEAD"], a.worktreePath);
+    await tracker.tick();
+    const reported = sent
+      .filter((s) => s.command === TRACKING_COMMANDS.commitReport)
+      .flatMap((s) =>
+        (s.payload as { commits: Array<{ sha: string }> }).commits.map(
+          (c) => c.sha,
+        ),
+      );
+    expect(reported).toContain(rebased);
+    expect(reported).not.toContain(mainSha);
+    expect(
+      (
+        await runGit(
+          ["notes", `--ref=${TRACE_NOTES_REF}`, "show", mainSha],
+          a.worktreePath,
+        )
+      ).code,
+    ).not.toBe(0);
+    expect(
+      parseTraceNote(
+        await git(
+          ["notes", `--ref=${TRACE_NOTES_REF}`, "show", rebased],
+          a.worktreePath,
+        ),
+      )?.sha,
+    ).toBe(rebased);
+  });
+
+  it("leaves a merged outside commit and the merge commit without a trace", async () => {
+    const a = await lane("A");
+    const { bridge, sent } = fakeBridge({
+      settings: settingsFor({ "vibe-1": { commitTrace: true } }),
+    });
+    const tracker = new LaneTracker({
+      laneDb,
+      sessionDb,
+      bridge: () => bridge,
+    });
+    await tracker.tick();
+    // A colleague's branch, merged into the lane.
+    await git(["checkout", "-q", "-b", "colleague"], repo);
+    writeFileSync(path.join(repo, "theirs.txt"), "theirs\n");
+    await git(["add", "."], repo);
+    await git(["commit", "-q", "-m", "colleague work"], repo);
+    const theirs = await git(["rev-parse", "HEAD"], repo);
+    await git(["checkout", "-q", "main"], repo);
+    edit(a, "mine.ts");
+    await git(["add", "."], a.worktreePath);
+    await git(["commit", "-q", "-m", "my work"], a.worktreePath);
+    const mine = await git(["rev-parse", "HEAD"], a.worktreePath);
+    await git(
+      ["merge", "-q", "--no-ff", "-m", "merge colleague", "colleague"],
+      a.worktreePath,
+    );
+    const merge = await git(["rev-parse", "HEAD"], a.worktreePath);
+    await tracker.tick();
+    const reported = sent
+      .filter((s) => s.command === TRACKING_COMMANDS.commitReport)
+      .flatMap((s) =>
+        (s.payload as { commits: Array<{ sha: string }> }).commits.map(
+          (c) => c.sha,
+        ),
+      );
+    expect(reported).toEqual([mine]);
+    for (const sha of [theirs, merge]) {
+      expect(
+        (
+          await runGit(
+            ["notes", `--ref=${TRACE_NOTES_REF}`, "show", sha],
+            a.worktreePath,
+          )
+        ).code,
+      ).not.toBe(0);
+    }
+    await git(["branch", "-D", "colleague"], repo);
+  });
+
+  it("traces more than one tick's worth of commits oldest first, none lost", async () => {
+    const a = await lane("A");
+    const { bridge, sent } = fakeBridge({
+      settings: settingsFor({ "vibe-1": { commitTrace: true } }),
+    });
+    const tracker = new LaneTracker({
+      laneDb,
+      sessionDb,
+      bridge: () => bridge,
+    });
+    await tracker.tick();
+    const made: string[] = [];
+    for (let i = 0; i < 105; i++) {
+      await git(
+        ["commit", "-q", "--allow-empty", "-m", `c${i}`],
+        a.worktreePath,
+      );
+      made.push(await git(["rev-parse", "HEAD"], a.worktreePath));
+    }
+    await tracker.tick();
+    await tracker.tick();
+    const reported = sent
+      .filter((s) => s.command === TRACKING_COMMANDS.commitReport)
+      .flatMap((s) =>
+        (s.payload as { commits: Array<{ sha: string }> }).commits.map(
+          (c) => c.sha,
+        ),
+      );
+    expect(reported).toEqual(made);
+  }, 60_000);
 
   it("never pushes notes, and a commit outside a lane gets none", async () => {
     const a = await lane("A");
