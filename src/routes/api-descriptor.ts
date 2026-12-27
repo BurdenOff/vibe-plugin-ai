@@ -235,6 +235,38 @@ const AI_ENDPOINTS: EndpointDescriptor[] = [
         required: false,
         description: "Context objects to include",
       },
+      background: {
+        type: "boolean",
+        required: false,
+        description:
+          "Answer at once (202) with a turnId and write the reply in the background; follow it with GET /api/ai/sessions/:id/turns/:turnId",
+      },
+    },
+  },
+  {
+    method: "GET",
+    path: "/api/ai/sessions/:id/turns/:turnId",
+    description:
+      "Follow a background reply: text from character `after` on, the new length, status and, when done, the whole answer",
+    parameters: {
+      after: {
+        type: "number",
+        required: false,
+        description: "Characters of the reply the client already has",
+      },
+    },
+  },
+  {
+    method: "GET",
+    path: "/api/ai/sessions/:id/turns/active",
+    description:
+      "The running background reply of a session, or the newest one that ended in the last 15 minutes ({ turn: null } when none)",
+    parameters: {
+      after: {
+        type: "number",
+        required: false,
+        description: "Characters of the reply the client already has",
+      },
     },
   },
   {

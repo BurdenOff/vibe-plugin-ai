@@ -74,6 +74,29 @@ export async function runProviderStream(
   contexts: unknown[] | undefined,
   forward: (chunk: StreamChunk) => void,
 ): Promise<string> {
+  const { content } = await runProviderStreamWithResult(
+    streamPrompt,
+    sessionId,
+    prompt,
+    contexts,
+    forward,
+  );
+  return content;
+}
+
+/**
+ * Same as `runProviderStream`, but also hands back the provider's whole
+ * answer (tokens, model, duration) when the callback form resolves with one.
+ * Used by background chat turns (BOFF-36183), which save that answer in the
+ * session log.
+ */
+export async function runProviderStreamWithResult(
+  streamPrompt: ProviderStreamPrompt,
+  sessionId: string,
+  prompt: string,
+  contexts: unknown[] | undefined,
+  forward: (chunk: StreamChunk) => void,
+): Promise<{ content: string; response: Record<string, unknown> }> {
   const collected: string[] = [];
   const onChunk = (chunk: StreamChunk) => {
     if (!chunk || chunk.type === "done" || chunk.type === "error") return;
@@ -89,16 +112,21 @@ export async function runProviderStream(
       collected.push(chunk.content);
       forward(chunk);
     }
-    return collected.join("");
+    const content = collected.join("");
+    return { content, response: { content } };
   }
   const response = await result;
-  const streamed = collected.join("");
-  if (streamed) return streamed;
-  const content =
+  const answer =
     response !== null && typeof response === "object"
-      ? (response as { content?: unknown }).content
-      : undefined;
-  return typeof content === "string" ? content : "";
+      ? (response as Record<string, unknown>)
+      : {};
+  const streamed = collected.join("");
+  const content = streamed
+    ? streamed
+    : typeof answer.content === "string"
+      ? answer.content
+      : "";
+  return { content, response: { ...answer, content } };
 }
 
 export interface StreamRouteDeps {

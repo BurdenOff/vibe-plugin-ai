@@ -87,6 +87,32 @@ vibe ai sdk claude -- --prompt "hello"   # one non-interactive prompt
 The plugin serves the AI workbench in the VibeControls web app through the
 agent. These parts are configured on the agent:
 
+### Replies written in the background
+
+The web app reaches the agent through the VibeControls gateway, which ends a
+request after about 30 seconds. To keep long replies, the app sends
+`POST /api/ai/sessions/:id/send` with `"background": true`. The agent then
+answers at once with `202 { background: true, turnId, sessionId, status: "running" }`
+and writes the reply on its own:
+
+- `GET /api/ai/sessions/:id/turns/:turnId?after=<n>` returns the reply text from
+  character `n` on, the new `length`, `status` (`running`, `completed` or
+  `failed`), `done`, and when the turn has ended the provider's whole answer
+  (`response`, `model`, `tokens`) or its `error`.
+- `GET /api/ai/sessions/:id/turns/active` returns the running turn of the
+  session, or the newest one that ended in the last 15 minutes, as
+  `{ turn }` (`null` when there is none). A client that reloaded uses it to
+  find the reply that is still being written.
+
+Providers that report chunks (`streamPrompt`) fill the text as it arrives;
+others fill it when they finish. The reply is saved in the session log when
+the turn ends, whether a client is watching or not. A second background send
+in the same session while a turn runs is refused with
+`409 { code: "TURN_IN_PROGRESS", turnId }`. Turns are kept in memory, so a
+turn that is running when the agent stops is lost; finished turns stay
+readable for 15 minutes and are then only in the session log. Without
+`background` the route answers as before, with the whole reply.
+
 ### File attachments
 
 Files attached to a chat message are uploaded to the agent first
