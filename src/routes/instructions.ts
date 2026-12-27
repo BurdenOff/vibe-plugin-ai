@@ -42,7 +42,17 @@ export const MAX_SYNC_TOTAL_BYTES = 1024 * 1024;
 export interface InstructionRouteDeps {
   sessionDb: SessionDatabase;
   manifestDb?: InstructionManifestDatabase;
+  /**
+   * The folder an AI tool runs in when its session has no working folder
+   * (every provider uses `workingDirectory || process.cwd()`). Instruction
+   * files of such a session go there, so the tool reads them (BOFF-25847).
+   */
+  defaultWorkingDirectory?: () => string;
 }
+
+/** The 400 answer when no folder can be found for the files. */
+export const NO_WORKING_DIRECTORY_ERROR =
+  "No working folder for the instruction files: the session is not known on this agent. Open the session again, or send an explicit workingDirectory.";
 
 // Canonical names the LLM CLIs read from cwd, plus a conservative custom allow.
 const CANONICAL = new Set(["AGENTS.md", "CLAUDE.md", "GEMINI.md"]);
@@ -58,14 +68,17 @@ interface ResolvedWorkingDirInput {
  * `sessionRoot` so any explicit `workingDirectory` override must stay contained
  * within it.
  */
-function resolveWorkingDirInput(
+export function resolveWorkingDirInput(
   sessionDb: SessionDatabase,
   sessionId?: string,
   workingDirectory?: string,
+  defaultWorkingDirectory: () => string = () => process.cwd(),
 ): ResolvedWorkingDirInput | null {
   let sessionRoot: string | undefined;
+  let sessionKnown = false;
   if (sessionId) {
     const session = sessionDb.getById(sessionId);
+    sessionKnown = Boolean(session);
     const wd = (session?.config as Record<string, unknown> | undefined)
       ?.workingDirectory;
     if (typeof wd === "string" && wd.trim()) {
@@ -78,6 +91,13 @@ function resolveWorkingDirInput(
   }
   if (sessionRoot) {
     return { workingDir: sessionRoot, sessionRoot };
+  }
+  // A session started without a working folder (the web app's New Session
+  // defaults) runs its AI tool in the agent's own folder: deliver the files
+  // there, the place the tool reads them from (BOFF-25847).
+  if (sessionKnown) {
+    const fallback = defaultWorkingDirectory().trim();
+    if (fallback) return { workingDir: fallback, sessionRoot: fallback };
   }
   return null;
 }
@@ -109,6 +129,8 @@ export interface InstructionSyncFileResult {
 
 export function createInstructionRoutes(deps: InstructionRouteDeps) {
   const { sessionDb, manifestDb } = deps;
+  const defaultWorkingDirectory =
+    deps.defaultWorkingDirectory ?? (() => process.cwd());
 
   return (
     new Elysia()
@@ -131,12 +153,13 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
             sessionDb,
             body.sessionId,
             body.workingDirectory,
+            defaultWorkingDirectory,
           );
           if (!wdInput) {
             set.status = 400;
             return {
-              error:
-                "A sessionId with a workingDirectory, or an explicit workingDirectory, is required",
+              error: NO_WORKING_DIRECTORY_ERROR,
+              code: "NO_WORKING_DIRECTORY",
             };
           }
 
@@ -332,12 +355,13 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
             sessionDb,
             body.sessionId,
             body.workingDirectory,
+            defaultWorkingDirectory,
           );
           if (!wdInput) {
             set.status = 400;
             return {
-              error:
-                "A sessionId with a workingDirectory, or an explicit workingDirectory, is required",
+              error: NO_WORKING_DIRECTORY_ERROR,
+              code: "NO_WORKING_DIRECTORY",
             };
           }
 
@@ -627,12 +651,13 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
             sessionDb,
             query.sessionId,
             query.workingDirectory,
+            defaultWorkingDirectory,
           );
           if (!wdInput) {
             set.status = 400;
             return {
-              error:
-                "A sessionId with a workingDirectory, or an explicit workingDirectory, is required",
+              error: NO_WORKING_DIRECTORY_ERROR,
+              code: "NO_WORKING_DIRECTORY",
             };
           }
 
@@ -749,12 +774,13 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
             sessionDb,
             body.sessionId,
             body.workingDirectory,
+            defaultWorkingDirectory,
           );
           if (!wdInput) {
             set.status = 400;
             return {
-              error:
-                "A sessionId with a workingDirectory, or an explicit workingDirectory, is required",
+              error: NO_WORKING_DIRECTORY_ERROR,
+              code: "NO_WORKING_DIRECTORY",
             };
           }
 

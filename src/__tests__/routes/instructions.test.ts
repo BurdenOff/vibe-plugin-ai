@@ -29,6 +29,7 @@ import { InstructionManifestDatabase } from "../../db/instruction-manifest.js";
 import {
   MAX_INSTRUCTION_FILE_BYTES,
   MAX_SYNC_FILES,
+  NO_WORKING_DIRECTORY_ERROR,
   createInstructionRoutes,
 } from "../../routes/instructions.js";
 
@@ -444,5 +445,63 @@ describe("BOFF-25847: /instructions & /instructions/sync safety", () => {
       }),
     );
     expect(syncTooMany.status).toBe(413);
+  });
+
+  it("delivers the files of a session without a working folder to the folder its AI tool runs in", async () => {
+    const agentHome = mkdtempSync(join(tmpdir(), "vibe-instr-home-"));
+    try {
+      const homeApp = createInstructionRoutes({
+        sessionDb,
+        manifestDb,
+        defaultWorkingDirectory: () => agentHome,
+      });
+      // The web app's New Session defaults: no workingDirectory.
+      const session = await sessionDb.create({
+        name: "defaults",
+        agentType: "claude",
+        providerPlugin: "claude",
+        config: {},
+      });
+      const sync = (files: Array<{ filename: string; content: string }>) =>
+        homeApp.handle(
+          new Request("http://localhost/instructions/sync", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ sessionId: session.id, files, prune: true }),
+          }),
+        );
+
+      const first = await sync([{ filename: "AGENTS.md", content: "# Rules" }]);
+      expect(first.status).toBe(200);
+      const body = (await first.json()) as {
+        workingDirectory: string;
+        written: string[];
+      };
+      expect(body.written).toEqual(["AGENTS.md"]);
+      expect(readFileSync(join(agentHome, "AGENTS.md"), "utf8")).toBe(
+        "# Rules",
+      );
+
+      // Unlinking the file removes the copy VibeControls wrote.
+      const pruned = await sync([]);
+      expect(pruned.status).toBe(200);
+      expect(existsSync(join(agentHome, "AGENTS.md"))).toBe(false);
+    } finally {
+      rmSync(agentHome, { recursive: true, force: true });
+    }
+  });
+
+  it("says what to do when the session is not known on the agent", async () => {
+    const res = await app.handle(
+      new Request("http://localhost/instructions/sync", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId: "missing", files: [] }),
+      }),
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string; code: string };
+    expect(body.error).toBe(NO_WORKING_DIRECTORY_ERROR);
+    expect(body.code).toBe("NO_WORKING_DIRECTORY");
   });
 });
