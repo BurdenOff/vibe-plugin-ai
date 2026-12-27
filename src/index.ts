@@ -771,9 +771,18 @@ export const createPlugin: VibePluginFactory = (
 
       const log = new BoundLogger(hs.logger, "ai-plugin");
 
+      // Open the tables here when createRoutes has not run for this
+      // instance yet. On boot the agent builds the routes first, but a live
+      // install or update starts the new instance (onServerStart, then
+      // onServerReady) before it rebuilds the routers, and a failed update
+      // starts the stopped instance again after onServerStop closed its
+      // tables. Without this, onServerReady found no QueueDatabase and the
+      // agent reported the update as failed although the new release was
+      // running (BOFF-33909). A later createRoutes reuses these tables.
+      if (hs.storage) openDatabases(hs.storage, hs.logger);
+
       // Hydrate all KV tables from the agent's encrypted storage before
-      // handling any requests. DBs were constructed in createRoutes; here
-      // we warm the in-memory cache.
+      // handling any requests; here we warm the in-memory cache.
       await hydrateDatabases();
       lifecycleStarted = true;
 
