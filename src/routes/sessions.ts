@@ -49,6 +49,16 @@ import {
   type LaneService,
 } from "../services/lanes.js";
 import { laneErrorResponse } from "./lanes.js";
+import {
+  ReplyTurnBusyError,
+  providerErrorDetails,
+  ReplyTurnStore,
+  type ReplyTurnSnapshot,
+} from "../services/reply-turns.js";
+import {
+  runProviderStreamWithResult,
+  type ProviderStreamPrompt,
+} from "./stream.js";
 
 interface AIProviderSummary {
   pluginName: string;
@@ -90,6 +100,13 @@ function providerSupportsMode(
   return !modes || modes.includes(mode);
 }
 
+/** `?after=` as a non-negative whole number; anything else reads as 0. */
+function parseAfter(raw: string | undefined): number {
+  if (!raw) return 0;
+  const value = Number.parseInt(raw, 10);
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
 export interface SessionRouteDeps {
   sessionDb: SessionDatabase;
   logDb: LogDatabase;
@@ -110,6 +127,11 @@ export interface SessionRouteDeps {
   activity?: ActivityReporter;
   /** Git worktree lanes (BOFF-23750); sessions may start in a new lane. */
   lanes?: LaneService;
+  /**
+   * Background chat turns (BOFF-36183). One store per route set; tests pass
+   * their own to control time and ids.
+   */
+  replyTurns?: ReplyTurnStore;
 }
 
 /**
@@ -212,6 +234,7 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
     activity,
     lanes,
   } = deps;
+  const replyTurns = deps.replyTurns ?? new ReplyTurnStore();
 
   const providersWithStatus = async (query: {
     refresh?: string;
@@ -578,6 +601,20 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
             set.status = 400;
             return { error: "Session is terminated" };
           }
+          // While a background turn (BOFF-36183) is still being written in
+          // this session, any other send is refused, background or not (an
+          // older app in a second tab sends without it), so two replies never
+          // mix in one session.
+          const background = body.background === true;
+          const runningTurn = replyTurns.activeTurnId(params.id);
+          if (runningTurn) {
+            set.status = 409;
+            return {
+              error: "A reply is still being written in this session",
+              code: "TURN_IN_PROGRESS",
+              turnId: runningTurn,
+            };
+          }
 
           // Allow per-message provider override (for multi-harness sessions)
           const targetAgentType =
@@ -848,36 +885,67 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
             ),
           });
 
-          try {
-            let response: unknown;
-            try {
-              response = await provider.sendPrompt(
+          const sendPrompt = provider.sendPrompt.bind(provider);
+          const streamPrompt = (
+            provider as { streamPrompt?: ProviderStreamPrompt }
+          ).streamPrompt?.bind(provider);
+
+          // One provider call. With `append`, a provider that reports chunks
+          // is asked to stream, and every text chunk is handed on.
+          const callProvider = async (
+            append?: (text: string) => void,
+          ): Promise<unknown> => {
+            if (append && streamPrompt) {
+              const { response } = await runProviderStreamWithResult(
+                streamPrompt,
                 params.id,
                 fullPrompt,
                 messageContexts,
+                (chunk) => {
+                  if (chunk.type === "text") append(chunk.content);
+                },
               );
+              return response;
+            }
+            return sendPrompt(params.id, fullPrompt, messageContexts);
+          };
+
+          const runProvider = async (
+            append?: (text: string) => void,
+          ): Promise<unknown> => {
+            // Remember whether part of a background reply was already handed
+            // on: a retry then would write the reply a second time after the
+            // first part, so it is not retried (same rule as the stream route).
+            let appended = false;
+            const track = append
+              ? (text: string) => {
+                  if (text) appended = true;
+                  append(text);
+                }
+              : undefined;
+            try {
+              return await callProvider(track);
             } catch (firstErr) {
               // If session not found in provider (lost after restart), re-create and retry
               const errMsg = firstErr instanceof Error ? firstErr.message : "";
               if (
-                errMsg.includes("not found") ||
-                errMsg.includes("Not found")
+                !appended &&
+                (errMsg.includes("not found") || errMsg.includes("Not found"))
               ) {
                 await ensureProviderSession();
-                response = await provider.sendPrompt(
-                  params.id,
-                  fullPrompt,
-                  messageContexts,
-                );
-              } else {
-                throw firstErr;
+                return await callProvider(append);
               }
+              throw firstErr;
             }
+          };
 
+          const recordReply = (response: unknown) => {
             sessionDb.update(params.id, { status: "active" });
 
             // Log output
-            const resp = response as Record<string, unknown>;
+            const resp = (
+              response !== null && typeof response === "object" ? response : {}
+            ) as Record<string, unknown>;
             logDb.append({
               sessionId: params.id,
               type: "output",
@@ -891,8 +959,9 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
             });
 
             finishActivity({ response });
-            return response;
-          } catch (err) {
+          };
+
+          const recordFailure = (err: unknown) => {
             finishActivity({ error: err });
             sessionDb.update(params.id, { status: "error" });
 
@@ -901,11 +970,63 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
               type: "error",
               content: err instanceof Error ? err.message : "Unknown error",
             });
+          };
+
+          if (background) {
+            // Answer at once; the reply is written on its own and saved in
+            // the session log when it ends, watched or not (BOFF-36183).
+            try {
+              const { turnId } = replyTurns.start(params.id, async (append) => {
+                try {
+                  const response = await runProvider(append);
+                  recordReply(response);
+                  const resp = (
+                    response !== null && typeof response === "object"
+                      ? response
+                      : {}
+                  ) as Record<string, unknown>;
+                  return {
+                    content:
+                      typeof resp.content === "string" ? resp.content : "",
+                    response: resp,
+                  };
+                } catch (err) {
+                  recordFailure(err);
+                  throw err;
+                }
+              });
+              set.status = 202;
+              return {
+                background: true,
+                turnId,
+                sessionId: params.id,
+                status: "running",
+              };
+            } catch (err) {
+              if (err instanceof ReplyTurnBusyError) {
+                set.status = 409;
+                return {
+                  error: err.message,
+                  code: "TURN_IN_PROGRESS",
+                  turnId: err.activeTurnId,
+                };
+              }
+              throw err;
+            }
+          }
+
+          try {
+            const response = await runProvider();
+            recordReply(response);
+            return response;
+          } catch (err) {
+            recordFailure(err);
 
             set.status = 500;
             return {
               error:
                 err instanceof Error ? err.message : "Failed to send prompt",
+              ...providerErrorDetails(err),
             };
           }
         },
@@ -931,7 +1052,57 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
                 }),
               ),
             ),
+            /**
+             * Answer at once with a turn id and write the reply in the
+             * background (BOFF-36183). Older agents ignore this field and
+             * answer with the whole reply, which clients still accept.
+             */
+            background: t.Optional(t.Boolean()),
           }),
+        },
+      )
+
+      // ── GET /sessions/:id/turns/active — The running or newest turn ───
+      // Lets a client that reloaded find the reply that is being written.
+      .get(
+        "/sessions/:id/turns/active",
+        ({ params, query, set }) => {
+          if (!sessionDb.getById(params.id)) {
+            set.status = 404;
+            return { error: "Session not found" };
+          }
+          const snapshot = replyTurns.latest(
+            params.id,
+            parseAfter(query.after),
+          );
+          return { turn: snapshot ?? null };
+        },
+        {
+          params: t.Object({ id: t.String() }),
+          query: t.Object({ after: t.Optional(t.String()) }),
+        },
+      )
+
+      // ── GET /sessions/:id/turns/:turnId — Follow one turn ─────────────
+      // `after` is the number of characters the client already has; the
+      // answer carries the text from there on and the new length.
+      .get(
+        "/sessions/:id/turns/:turnId",
+        ({ params, query, set }): ReplyTurnSnapshot | { error: string } => {
+          const snapshot = replyTurns.read(
+            params.id,
+            params.turnId,
+            parseAfter(query.after),
+          );
+          if (!snapshot) {
+            set.status = 404;
+            return { error: "Turn not found" };
+          }
+          return snapshot;
+        },
+        {
+          params: t.Object({ id: t.String(), turnId: t.String() }),
+          query: t.Object({ after: t.Optional(t.String()) }),
         },
       )
 
@@ -1128,6 +1299,7 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
           }
 
           try {
+            replyTurns.forgetSession(params.id);
             const purged = await purgeSessionCascade(
               params.id,
               session.agentType,
@@ -1276,6 +1448,7 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
             }
 
             try {
+              replyTurns.forgetSession(id);
               await purgeSessionCascade(id, session.agentType, deps);
               results.push({ id, success: true });
             } catch (err) {
