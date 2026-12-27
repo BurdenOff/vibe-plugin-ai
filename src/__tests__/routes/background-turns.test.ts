@@ -220,4 +220,45 @@ describe("background chat turns (BOFF-36183)", () => {
     const none = await get(app, `/sessions/${session.id}/turns/active`);
     expect(none.json).toEqual({ turn: null });
   });
+
+  it("passes a provider error's code and next step on, in both modes", async () => {
+    const providerError = () =>
+      Object.assign(new Error("Claude could not answer: no credit left."), {
+        code: "CREDIT_EXHAUSTED",
+        nextStep: "Add credit in the Claude Console.",
+      });
+    const provider = {
+      sendPrompt: async () => {
+        throw providerError();
+      },
+    };
+    const { app, session } = await setup(provider);
+
+    const sync = await send(app, session.id, { prompt: "hi" });
+    expect(sync.status).toBe(500);
+    expect(sync.json).toEqual({
+      error: "Claude could not answer: no credit left.",
+      code: "CREDIT_EXHAUSTED",
+      nextStep: "Add credit in the Claude Console.",
+    });
+
+    const started = await send(app, session.id, {
+      prompt: "hi",
+      background: true,
+    });
+    expect(started.status).toBe(202);
+    const turnId = started.json.turnId as string;
+    let turn: Record<string, unknown> = {};
+    for (let i = 0; i < 50; i++) {
+      turn = (await get(app, `/sessions/${session.id}/turns/${turnId}`)).json;
+      if (turn.done) break;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(turn.status).toBe("failed");
+    expect(turn.error).toBe("Claude could not answer: no credit left.");
+    expect(turn.errorDetails).toEqual({
+      code: "CREDIT_EXHAUSTED",
+      nextStep: "Add credit in the Claude Console.",
+    });
+  });
 });

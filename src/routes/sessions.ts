@@ -51,6 +51,7 @@ import {
 import { laneErrorResponse } from "./lanes.js";
 import {
   ReplyTurnBusyError,
+  providerErrorDetails,
   ReplyTurnStore,
   type ReplyTurnSnapshot,
 } from "../services/reply-turns.js";
@@ -1015,6 +1016,7 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
             return {
               error:
                 err instanceof Error ? err.message : "Failed to send prompt",
+              ...providerErrorDetails(err),
             };
           }
         },

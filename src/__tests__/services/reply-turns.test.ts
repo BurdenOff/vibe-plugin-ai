@@ -6,6 +6,7 @@ import {
   ReplyTurnBusyError,
   ReplyTurnFailure,
   ReplyTurnStore,
+  providerErrorDetails,
 } from "../../services/reply-turns.js";
 
 function deferred<T>() {
@@ -193,5 +194,48 @@ describe("ReplyTurnStore (BOFF-36183)", () => {
     }
     expect(turns.read("a", "t1")).toBeUndefined();
     expect(turns.read("c", "t3")?.text).toBe("c");
+  });
+});
+
+describe("providerErrorDetails", () => {
+  it("keeps the code and next step a provider plugin puts on its error", async () => {
+    const err = Object.assign(new Error("Claude could not answer"), {
+      code: "CREDIT_EXHAUSTED",
+      nextStep: "  Add credit.  ",
+    });
+    expect(providerErrorDetails(err)).toEqual({
+      code: "CREDIT_EXHAUSTED",
+      nextStep: "Add credit.",
+    });
+
+    const { turns } = store();
+    const { turnId, done } = turns.start("s1", async () => {
+      throw err;
+    });
+    await done;
+    expect(turns.read("s1", turnId)?.errorDetails).toEqual({
+      code: "CREDIT_EXHAUSTED",
+      nextStep: "Add credit.",
+    });
+  });
+
+  it("ignores errno and Node codes, and errors without details", () => {
+    expect(
+      providerErrorDetails(Object.assign(new Error("x"), { code: "ENOENT" })),
+    ).toBeUndefined();
+    expect(
+      providerErrorDetails(
+        Object.assign(new Error("x"), { code: "ERR_INVALID_ARG_TYPE" }),
+      ),
+    ).toBeUndefined();
+    expect(providerErrorDetails(new Error("plain"))).toBeUndefined();
+    expect(providerErrorDetails("text")).toBeUndefined();
+    expect(providerErrorDetails(null)).toBeUndefined();
+  });
+
+  it("returns the details of a ReplyTurnFailure as they are", () => {
+    expect(
+      providerErrorDetails(new ReplyTurnFailure("m", { code: "X_Y", a: 1 })),
+    ).toEqual({ code: "X_Y", a: 1 });
   });
 });

@@ -98,6 +98,35 @@ export class ReplyTurnFailure extends Error {
   }
 }
 
+/**
+ * The fields a client can act on from a provider failure: the details of a
+ * ReplyTurnFailure, or a string `code` and `nextStep` that provider plugins
+ * put on their own errors (for example the Claude plugin's ClaudeApiError).
+ * Undefined when there are none.
+ */
+export function providerErrorDetails(
+  err: unknown,
+): Record<string, unknown> | undefined {
+  if (err instanceof ReplyTurnFailure) return err.details;
+  if (err === null || typeof err !== "object") return undefined;
+  const e = err as Record<string, unknown>;
+  const details: Record<string, unknown> = {};
+  // Provider codes look like CREDIT_EXHAUSTED; errno codes (ENOENT) and
+  // Node's ERR_* codes are not meant for the person reading the chat.
+  if (
+    typeof e.code === "string" &&
+    e.code.length <= 64 &&
+    /^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$/.test(e.code) &&
+    !e.code.startsWith("ERR_")
+  ) {
+    details.code = e.code;
+  }
+  if (typeof e.nextStep === "string" && e.nextStep.trim()) {
+    details.nextStep = e.nextStep.trim().slice(0, 500);
+  }
+  return Object.keys(details).length > 0 ? details : undefined;
+}
+
 function tokensOf(
   response: Record<string, unknown> | undefined,
 ): ReplyTurnTokens | undefined {
@@ -185,7 +214,8 @@ export class ReplyTurnStore {
         record.status = "failed";
         record.error =
           err instanceof Error ? err.message : "The reply could not be written";
-        if (err instanceof ReplyTurnFailure) record.errorDetails = err.details;
+        const details = providerErrorDetails(err);
+        if (details) record.errorDetails = details;
       } finally {
         const end = this.now();
         record.finishedAt = end;
