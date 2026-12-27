@@ -25,8 +25,11 @@ import { createHash } from "node:crypto";
 export const OVERLAP_LIMITS = {
   /** Changed paths kept per lane; more are cut and the lane marked partial. */
   maxPaths: 500,
-  /** Bytes of one report as JSON. */
-  maxReportBytes: 64 * 1024,
+  /**
+   * Bytes of one report as JSON: 60 KB, so the bridge frame with its
+   * envelope stays under the agent's 64 KB request cap.
+   */
+  maxReportBytes: 60 * 1024,
   /** Lanes one agent reports. */
   maxLanesPerAgent: 20,
   /** Least time between two reports of one agent. */

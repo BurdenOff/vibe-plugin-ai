@@ -396,7 +396,7 @@ name, the branch, a repository key (SHA-256 of the normalised remote salted
 with the workspace), the base commit and up to 500 changed paths. Never file
 contents, diffs or the remote URL. It sends only when that set changes,
 plus a heartbeat every 60 seconds, at most one report every 5 seconds, 20
-lanes and 64 KB per report; larger reports are cut and marked partial. The
+lanes and 60 KB per report; larger reports are cut and marked partial. The
 service keeps reports for about two minutes and tells each lane who else
 touches its files. `GET /api/ai/lanes/tracking` shows the state (`off`,
 `on`, `unavailable`, `agent-too-old`).
