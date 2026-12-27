@@ -106,11 +106,13 @@ and writes the reply on its own:
 
 Providers that report chunks (`streamPrompt`) fill the text as it arrives;
 others fill it when they finish. The reply is saved in the session log when
-the turn ends, whether a client is watching or not. A second background send
-in the same session while a turn runs is refused with
-`409 { code: "TURN_IN_PROGRESS", turnId }`. Turns are kept in memory, so a
+the turn ends, whether a client is watching or not. Any other send in the
+same session while a turn runs (with or without `background`) is refused with
+`409 { code: "TURN_IN_PROGRESS", turnId }`; stop the running reply with
+`POST /api/ai/sessions/:id/cancel` first. Turns are kept in memory, so a
 turn that is running when the agent stops is lost; finished turns stay
-readable for 15 minutes and are then only in the session log. Without
+readable for 15 minutes and are then only in the session log. Deleting a
+session forgets its turns at once, a running one included. Without
 `background` the route answers as before, with the whole reply.
 
 ### File attachments

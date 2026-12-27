@@ -601,12 +601,12 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
             set.status = 400;
             return { error: "Session is terminated" };
           }
-          // A background turn (BOFF-36183) is refused while another one is
-          // still being written in this session, so two replies never mix.
+          // While a background turn (BOFF-36183) is still being written in
+          // this session, any other send is refused, background or not (an
+          // older app in a second tab sends without it), so two replies never
+          // mix in one session.
           const background = body.background === true;
-          const runningTurn = background
-            ? replyTurns.activeTurnId(params.id)
-            : undefined;
+          const runningTurn = replyTurns.activeTurnId(params.id);
           if (runningTurn) {
             set.status = 409;
             return {

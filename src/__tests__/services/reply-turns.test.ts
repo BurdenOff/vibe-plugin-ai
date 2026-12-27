@@ -171,6 +171,26 @@ describe("ReplyTurnStore (BOFF-36183)", () => {
     expect(turns.read("s1", b.turnId)).toBeUndefined();
   });
 
+  it("forgets a running turn of a deleted session as well", async () => {
+    const { turns } = store();
+    let finish: (() => void) | undefined;
+    const running = turns.start(
+      "s1",
+      (append) =>
+        new Promise((resolve) => {
+          append("partial");
+          finish = () => resolve({ content: "partial and more", response: {} });
+        }),
+    );
+    turns.forgetSession("s1");
+    expect(turns.read("s1", running.turnId)).toBeUndefined();
+    expect(turns.activeTurnId("s1")).toBeUndefined();
+    expect(turns.latest("s1")).toBeUndefined();
+    finish?.();
+    await running.done;
+    expect(turns.read("s1", running.turnId)).toBeUndefined();
+  });
+
   it("clamps offsets outside the reply", async () => {
     const { turns } = store();
     const { turnId, done } = turns.start("s1", async () => ({

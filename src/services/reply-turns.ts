@@ -259,13 +259,17 @@ export class ReplyTurnStore {
     return newest ? this.snapshot(newest, after) : undefined;
   }
 
-  /** Forget every turn of a session (used when a session is deleted). */
+  /**
+   * Forget every turn of a session, running ones included (used when a
+   * session is deleted). The deletion also cancels the provider request, so a
+   * running turn ends soon after; its text must not stay readable by turn id
+   * for the retention window once the session and its log are gone.
+   */
   forgetSession(sessionId: string): void {
     for (const [id, record] of this.turns) {
-      if (record.sessionId === sessionId && record.status !== "running") {
-        this.turns.delete(id);
-      }
+      if (record.sessionId === sessionId) this.turns.delete(id);
     }
+    this.activeBySession.delete(sessionId);
   }
 
   private snapshot(record: ReplyTurnRecord, after: number): ReplyTurnSnapshot {

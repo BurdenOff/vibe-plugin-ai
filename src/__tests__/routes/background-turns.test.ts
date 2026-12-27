@@ -124,6 +124,10 @@ describe("background chat turns (BOFF-36183)", () => {
     expect(busy.status).toBe(409);
     expect(busy.json.code).toBe("TURN_IN_PROGRESS");
     expect(busy.json.turnId).toBe("turn-1");
+    // An older client that sends without `background` is refused as well.
+    const busySync = await send(app, session.id, { prompt: "again" });
+    expect(busySync.status).toBe(409);
+    expect(busySync.json.code).toBe("TURN_IN_PROGRESS");
 
     gate.resolve();
     while (replyTurns.activeTurnId(session.id)) await Bun.sleep(1);
