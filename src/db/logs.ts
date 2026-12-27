@@ -85,7 +85,21 @@ export class LogDatabase {
       return rec;
     }
     this.store.put(rec);
+    for (const listener of this.appendListeners) {
+      try {
+        listener(rec);
+      } catch {
+        // A listener never stops a log from being written.
+      }
+    }
     return rec;
+  }
+
+  private readonly appendListeners: Array<(rec: AILogRecord) => void> = [];
+
+  /** Run `listener` after each log entry is stored. */
+  onAppend(listener: (rec: AILogRecord) => void): void {
+    this.appendListeners.push(listener);
   }
 
   getById(id: string): AILogRecord | null {

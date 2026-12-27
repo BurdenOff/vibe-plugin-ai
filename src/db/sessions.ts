@@ -157,7 +157,16 @@ export class SessionDatabase {
 
   /** Permanently and durably erase a session record from local storage. */
   async purge(id: string): Promise<boolean> {
-    return this.store.deleteDurable(id);
+    const removed = await this.store.deleteDurable(id);
+    for (const listener of this.purgeListeners) listener(id);
+    return removed;
+  }
+
+  private readonly purgeListeners: Array<(id: string) => void> = [];
+
+  /** Run `listener` after a session is purged (records keyed by session). */
+  onPurge(listener: (id: string) => void): void {
+    this.purgeListeners.push(listener);
   }
 
   close(): void {

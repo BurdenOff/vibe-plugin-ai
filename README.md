@@ -176,6 +176,42 @@ refuses an event (for example, quota reached) reporting pauses for ten
 minutes; prompts keep working. Set `VIBE_AI_ACTIVITY_EVENTS=off` on the
 agent to stop sending them.
 
+### Estimated AI cost per pull request
+
+`GET /api/ai/reports/pr-cost?vibeId=<id>&days=30&minMerged=3` answers what
+the AI sessions on this agent cost for each pull request they produced.
+
+- While a session produces output the agent notes the repository, the
+  branch and the commit of its working folder (at most once a minute, with
+  read-only Git commands). Every branch seen is kept, because coding tools
+  often create a branch while they work. A lane's branch is always
+  recorded with the lane's repository, also when the coding tool moved to
+  another branch or the lane was finished and its worktree removed.
+- Sessions that ran before the agent had this report are linked only when
+  their branch is known for certain, which is the case for lanes. Other
+  older sessions stay unlinked and are listed under sessions with no pull
+  request, because their folder's current branch may belong to a later
+  pull request. A report runs Git for an older session at most once while
+  the agent runs, also when its folder turns out not to be a repository.
+- Each branch is matched to the pull requests opened from it in the same
+  repository, through the GitOps provider plugin connected on this agent
+  (GitHub, GitLab, Bitbucket or Azure DevOps). If the provider is not
+  connected, the report says so and how to connect it.
+- Rows are per coding tool (harness) and model: sessions, pull requests
+  opened, merged, closed and still open, the estimated cost, and the cost
+  per merged pull request once at least `minMerged` (default 3) are merged.
+  Sessions with no pull request are listed on their own so unused work is
+  visible.
+- Several sessions on one pull request are added together and the pull
+  request is counted once. A session linked to several pull requests has
+  its cost split equally between them.
+- Amounts are estimates in US dollars from the logged token counts and the
+  provider's list prices, for your own keys and subscriptions. VibeControls
+  AI credits are never included. A session with no token counts, or a model
+  with no list price, is shown as unknown, never as zero.
+- There is no per-person view. Nothing is sent to the VibeControls service:
+  the report is computed when you ask for it, and holds no message text.
+
 ### Lanes: one Git worktree per session
 
 Two AI sessions that share a folder overwrite each other's files. A lane
