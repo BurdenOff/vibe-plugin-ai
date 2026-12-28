@@ -663,6 +663,8 @@ interface ActiveRun {
   laneId: string;
   cancelRequested: boolean;
   stop: (() => void) | null;
+  /** Settles once the pack is written (or its setup failed). */
+  prepared: Promise<void>;
   done: Promise<void>;
 }
 
@@ -773,11 +775,15 @@ export class ProofService {
     // limit cannot be exceeded while a run is still being set up.
     const packId = randomUUID();
     let resolveDone: () => void = () => undefined;
+    let resolvePrepared: () => void = () => undefined;
     const run: ActiveRun = {
       packId,
       laneId: lane.id,
       cancelRequested: false,
       stop: null,
+      prepared: new Promise<void>((r) => {
+        resolvePrepared = r;
+      }),
       done: new Promise<void>((r) => {
         resolveDone = r;
       }),
@@ -789,9 +795,11 @@ export class ProofService {
       pack = await this.preparePack(lane, checks, settings, packId);
     } catch (err) {
       this.active.delete(packId);
+      resolvePrepared();
       resolveDone();
       throw err;
     }
+    resolvePrepared();
 
     void this.execute(pack, run)
       .catch((err: unknown) =>
@@ -936,6 +944,7 @@ export class ProofService {
 
   /** Cancel a running pack; resolves once its final state is written. */
   async cancel(packId: string): Promise<ProofPackView> {
+    await this.untilPrepared(packId);
     const pack = this.packDb.get(packId);
     if (!pack) {
       throw new ProofError(
@@ -963,9 +972,21 @@ export class ProofService {
     await this.active.get(packId)?.done;
   }
 
+  /**
+   * A run's id is known (for example from PROOF_RUN_ACTIVE) as soon as its
+   * slot is reserved, a moment before its pack is written. Wait for that
+   * write so a caller that follows the id never reads "not found" for a run
+   * that exists.
+   */
+  private async untilPrepared(packId: string): Promise<void> {
+    const run = this.active.get(packId);
+    if (run && !this.packDb.get(packId)) await run.prepared;
+  }
+
   // ── Reading ──
 
   async get(packId: string): Promise<ProofPackView> {
+    await this.untilPrepared(packId);
     await this.packDb.pruneExpired(this.now());
     const pack = this.packDb.get(packId);
     if (!pack) {

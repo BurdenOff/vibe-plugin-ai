@@ -701,6 +701,91 @@ describe("ProofService runs", () => {
     expect(pack.status).toBe("passed");
   });
 
+  it("shows a run that another caller follows before its pack is written", async () => {
+    const s = await setup({
+      runCheck: async (_argv, opts) => {
+        let resolveRun: () => void = () => undefined;
+        const done = new Promise<void>((r) => {
+          resolveRun = r;
+        });
+        opts.onStart?.(() => resolveRun());
+        await done;
+        return {
+          exitCode: null,
+          timedOut: false,
+          cancelled: true,
+          output: "",
+          outputBytes: 0,
+          startError: null,
+          program: "/usr/bin/one",
+          programInWorktree: false,
+        };
+      },
+    });
+    await s.proof.saveSettings({
+      vibeId: "vibe-1",
+      checks: [{ name: "One", command: "one" }],
+    });
+    // Hold the first write of the pack, so the run's slot is reserved but
+    // its pack is not stored yet (the window a bake-off tick can hit).
+    const original = s.packDb.putDurable.bind(s.packDb);
+    let releaseWrite: () => void = () => undefined;
+    const writeHeld = new Promise<void>((r) => {
+      releaseWrite = r;
+    });
+    let held = false;
+    s.packDb.putDurable = async (pack: ProofPack) => {
+      if (!held) {
+        held = true;
+        await writeHeld;
+      }
+      return original(pack);
+    };
+    const first = s.proof.startRun(s.laneId);
+    const refusal: unknown = await s.proof
+      .startRun(s.laneId)
+      .then(() => null)
+      .catch((err: unknown) => err);
+    expect(refusal).toMatchObject({ code: "PROOF_RUN_ACTIVE" });
+    const packId =
+      refusal instanceof ProofError ? String(refusal.details["packId"]) : "";
+    expect(s.packDb.get(packId)).toBeNull();
+    const read = s.proof.get(packId);
+    releaseWrite();
+    const view = await read;
+    expect(view.id).toBe(packId);
+    expect(view.status).toBe("running");
+    expect((await first).id).toBe(packId);
+    const cancelled = await s.proof.cancel(packId);
+    expect(cancelled.status).toBe("cancelled");
+  });
+
+  it("answers not found once a followed run's setup failed", async () => {
+    const s = await setup();
+    await s.proof.saveSettings({
+      vibeId: "vibe-1",
+      checks: [{ name: "Ok", command: `${BUN} -e "process.exit(0)"` }],
+    });
+    let failWrite: (err: Error) => void = () => undefined;
+    const writeFails = new Promise<ProofPack>((_resolve, reject) => {
+      failWrite = reject;
+    });
+    // The run may not have reached the write yet when it fails.
+    writeFails.catch(() => undefined);
+    s.packDb.putDurable = () => writeFails;
+    const first = s.proof.startRun(s.laneId).catch((err: unknown) => err);
+    const refusal: unknown = await s.proof
+      .startRun(s.laneId)
+      .then(() => null)
+      .catch((err: unknown) => err);
+    const packId =
+      refusal instanceof ProofError ? String(refusal.details["packId"]) : "";
+    const read = s.proof.get(packId).catch((err: unknown) => err);
+    failWrite(new Error("disk full"));
+    expect(await first).toBeInstanceOf(Error);
+    expect(await read).toMatchObject({ code: "PROOF_PACK_NOT_FOUND" });
+  });
+
   it("refuses a lane that belongs to no vibe", async () => {
     const s = await setup({ vibeId: null });
     await expect(s.proof.startRun(s.laneId)).rejects.toMatchObject({
