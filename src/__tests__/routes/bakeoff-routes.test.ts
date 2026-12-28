@@ -133,6 +133,12 @@ interface World {
   clock: { ms: number };
   audit: Array<{ event: string; payload?: Record<string, unknown> }>;
   proofRoutes: boolean;
+  /** Every call the service made to the plugin's own routes. */
+  calls: Array<{
+    method: string;
+    path: string;
+    body?: Record<string, unknown>;
+  }>;
 }
 
 async function world(
@@ -207,7 +213,9 @@ async function world(
     .use(createLaneRoutes({ laneDb, lanes, sessionDb }))
     .use(createBakeoffRoutes({ bakeoffs: () => service, internal: () => call }))
     .use(proofRoutes);
+  const calls: World["calls"] = [];
   call = async (method, p, body) => {
+    calls.push({ method, path: p, ...(body ? { body } : {}) });
     const res = await app.handle(
       new Request(`http://localhost${p}`, {
         method,
@@ -242,6 +250,7 @@ async function world(
     clock,
     audit,
     proofRoutes: opts.proof === "passed",
+    calls,
   };
 }
 
@@ -529,11 +538,49 @@ describe("bake-off routes (BOFF-23751)", () => {
     expect(branches).toContain(win!.branch);
     expect(branches).toContain(lose!.branch);
     expect(w.audit.map((a) => a.event)).toContain("ai.bakeoff.winner");
+    // The losing lane went through the Finish-lane route, so its rules (and
+    // the proof gate on agents that have it) apply, with checks skipped.
+    expect(
+      w.calls.find(
+        (c) =>
+          c.method === "POST" && c.path === `/lanes/${lose!.laneId}/finish`,
+      )?.body,
+    ).toEqual({ confirm: confirm[lose!.laneId], skipChecks: true });
 
     const again = await http(w, "POST", `/bakeoffs/${id}/winner`, {
       entrantId: "e2",
     });
     expect(again.json["code"]).toBe("BAKEOFF_DECIDED");
+  });
+
+  it("refuses a winner whose lane was finished outside the bake-off", async () => {
+    const w = await world();
+    const res = await http(w, "POST", "/bakeoffs", startBody());
+    const id = String(res.json["id"]);
+    w.claude.done.resolve({ content: "ok" });
+    w.codex.done.resolve({ content: "ok" });
+    await settle();
+    await w.service.tick();
+    let got = await http(w, "GET", `/bakeoffs/${id}`);
+    const [first] = entrantsOf(got.json);
+    // Idle clean-up or a manual Finish lane removed the first lane.
+    const done = await http(w, "POST", `/lanes/${first!.laneId}/finish`, {});
+    expect(done.status).toBe(200);
+
+    const refused = await http(w, "POST", `/bakeoffs/${id}/winner`, {
+      entrantId: "e1",
+    });
+    expect(refused.status).toBe(409);
+    expect(refused.json["code"]).toBe("BAKEOFF_WINNER_NOT_READY");
+    got = await http(w, "GET", `/bakeoffs/${id}`);
+    expect(entrantsOf(got.json)[0]?.laneFinished).toBe(true);
+    expect(got.json["status"]).not.toBe("decided");
+
+    const other = await http(w, "POST", `/bakeoffs/${id}/winner`, {
+      entrantId: "e2",
+    });
+    expect(other.status).toBe(200);
+    expect(other.json["winnerEntrantId"]).toBe("e2");
   });
 
   it("does not let a running entrant win, and Cancel all stops every running one", async () => {
