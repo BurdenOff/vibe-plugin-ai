@@ -374,6 +374,12 @@ const AI_ENDPOINTS: EndpointDescriptor[] = [
         required: false,
         description: "Confirmation code from the LANE_HAS_UNSAVED_WORK refusal",
       },
+      skipChecks: {
+        type: "boolean",
+        required: false,
+        description:
+          "Finish although the vibe's proof checks did not run on the current code; the checks are recorded as skipped",
+      },
     },
   },
   {
@@ -414,6 +420,84 @@ const AI_ENDPOINTS: EndpointDescriptor[] = [
         description: "Report what would happen and change nothing",
       },
     },
+  },
+
+  // Proof packs (checks the agent runs itself on a lane, BOFF-23754)
+  {
+    method: "GET",
+    path: "/api/ai/proof/settings",
+    description:
+      "Get a vibe's proof checks, how long packs are kept and whether finishing a lane needs a current pack",
+    parameters: {
+      vibeId: { type: "string", required: true, description: "Vibe id" },
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/ai/proof/settings",
+    description:
+      "Save a vibe's proof checks (at most 10; each a command run without a shell, with a time limit of 10 to 1800 seconds)",
+    body: {
+      vibeId: { type: "string", required: true, description: "Vibe id" },
+      checks: {
+        type: "array",
+        required: true,
+        description: "Checks: { name, command, timeoutSec? }",
+      },
+      retentionDays: {
+        type: "number",
+        required: false,
+        description: "Days a pack is kept (1 to 365, default 30)",
+      },
+      requireBeforeFinish: {
+        type: "boolean",
+        required: false,
+        description:
+          "Ask for a current pack before a lane is finished (default true)",
+      },
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/ai/proof/runs",
+    description:
+      "Run the vibe's checks on a lane; answers at once with the running pack",
+    body: {
+      laneId: { type: "string", required: true, description: "Lane id" },
+    },
+  },
+  {
+    method: "GET",
+    path: "/api/ai/proof/packs",
+    description: "List proof packs, newest first",
+    parameters: {
+      laneId: {
+        type: "string",
+        required: false,
+        description: "Filter by lane",
+      },
+      vibeId: {
+        type: "string",
+        required: false,
+        description: "Filter by vibe",
+      },
+      sessionId: {
+        type: "string",
+        required: false,
+        description: "Filter by AI session",
+      },
+    },
+  },
+  {
+    method: "GET",
+    path: "/api/ai/proof/packs/:id",
+    description:
+      "Get one proof pack with its checks and whether the code changed after they ran",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/proof/packs/:id/cancel",
+    description: "Stop a running proof pack",
   },
 
   // Dispatch

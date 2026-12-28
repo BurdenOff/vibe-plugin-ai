@@ -524,6 +524,70 @@ it from the New Session dialog and shows the comparison.
   `ai.bakeoff.started`, `ai.bakeoff.winner` and `ai.bakeoff.cancelled` record
   who did what, without the prompt.
 
+### Proof packs: checks the agent runs itself
+
+A coding agent can say that its work builds and passes its tests. A proof
+pack is the VibeControls agent checking that for itself, on the lane's
+working copy, so a reviewer does not have to run everything again.
+
+- A vibe has up to ten checks, for example `bun run build`, `bun test` and
+  `bun run lint`. Each is one command with its own time limit (10 seconds to
+  30 minutes, default 10 minutes). Checks run without a shell: write
+  `a && b` as two checks or as a package script. A bare program name is
+  looked up on the agent's own PATH only, never in the lane's folder: the
+  coding agent could otherwise put a program of the same name in
+  `node_modules/.bin`, which Git ignores, so the diff would not show it.
+  To run a program from the repository, name its path (`./gradlew`,
+  `./node_modules/.bin/eslint`); the pack then flags that check.
+  `GET /api/ai/proof/settings?vibeId=<id>` reads them and
+  `POST /api/ai/proof/settings` saves them; the workspace lets only the
+  agent's administrators save them, because they decide what the agent runs.
+- `POST /api/ai/proof/runs` with `{ laneId }` runs the checks one after the
+  other in the lane's worktree with `CI=true` and answers at once with the
+  running pack; read it with `GET /api/ai/proof/packs/:id`, stop it with
+  `POST /api/ai/proof/packs/:id/cancel`. One run per lane and two per agent
+  at a time. A time limit or a cancel stops the whole process tree.
+- A pack records the commit, whether there were uncommitted changes, the
+  diff against the lane's base and, per check, the command, the program
+  that was started (with `programInWorktree` when it lies in the lane's
+  folder; the pack counts these in `checksFromWorktree`), exit code,
+  duration and the last 64 KB of its output. The output is redacted first:
+  values of environment variables whose names look secret, well-known token
+  formats, passwords in URLs, `Authorization` values and secret-looking
+  `name=value` pairs are replaced with `[redacted]`.
+- Only a check that exited with 0 inside its time limit is `passed`.
+  `failed`, `timed_out`, `cancelled`, `skipped` and `error` (for example a
+  command that is not installed) never count as passed, and a pack is
+  `passed` only when every check passed.
+- Every read compares the working copy with a fingerprint taken when the
+  checks ended (commit, changes to tracked files, new files that Git does
+  not ignore). If the code changed, the pack's `freshness` is `changed`.
+  After the lane is finished, the branch tip is compared instead.
+- When a vibe has checks, `POST /api/ai/lanes/:id/finish` refuses with
+  `LANE_CHECKS_NOT_RUN` until a pack ran on the current code. Send
+  `skipChecks: true` to finish anyway; the pack then lists every check as
+  skipped. Turn this off with `requireBeforeFinish: false`.
+- A bake-off runs the vibe's checks on every entrant that completed and
+  shows each result next to the entrant. If that lane's checks are already
+  running (for example started from the Proof dialog), it follows that run
+  instead of starting a second one. When you pick a winner, the other lanes
+  are finished through the route above with `skipChecks: true`: a lane whose
+  pack still matches its code keeps that pack, and only a lane without a
+  current pack (its entrant did not complete, or its code changed after the
+  checks) gets a skipped pack. Their branches are kept and nothing of them
+  is merged.
+- One run per lane and at most two runs per agent at a time. Two requests
+  for the same lane that arrive together start one run; the other is
+  refused with `PROOF_RUN_ACTIVE` and the id of the running pack, and a
+  third lane is refused with `PROOF_BUSY` until a run ends.
+- Packs are kept on the agent, with the AI sessions they belong to, for 30
+  days by default (`retentionDays`, 1 to 365), and at most 20 per lane. A run
+  cut short by an agent restart is marked `interrupted`.
+
+Screenshots of web pages are not part of the first version: the browser
+plugin refuses local addresses, so pages served by the lane cannot be
+captured safely yet.
+
 ## Requirements
 
 - VibeControls Agent >= 1.1.0

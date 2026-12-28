@@ -12,6 +12,11 @@
  *                                    Refuses with LANE_HAS_UNSAVED_WORK and
  *                                    a confirmation code while work would be
  *                                    lost; repeat with `confirm` to proceed.
+ *                                    When the vibe has proof checks, refuses
+ *                                    with LANE_CHECKS_NOT_RUN until a pack
+ *                                    ran on the current code; `skipChecks`
+ *                                    finishes anyway and records the checks
+ *                                    as skipped (BOFF-23754).
  *   POST /lanes/recover              Re-run the restart scan.
  *   GET  /lanes/:id/diff             The lane's changes against its base as
  *                                    a unified diff (committed, staged,
@@ -60,6 +65,7 @@ import {
   laneSetupCommandsAllowed,
   type RemoteGateHostServices,
 } from "./permission-guard.js";
+import { ProofError, type ProofService } from "../services/proof.js";
 
 export interface LaneRouteDeps {
   laneDb: LaneDatabase;
@@ -74,6 +80,8 @@ export interface LaneRouteDeps {
   git?: GitRunner;
   /** Applies cloud job patches; the route answers 404 without it. */
   cloudApply?: CloudApplyService | null;
+  /** Proof packs (BOFF-23754); finishing a lane checks for a current one. */
+  proof?: ProofService;
 }
 
 /** A remote name `git push` accepts without reading it as an option. */
@@ -92,7 +100,7 @@ export function laneErrorResponse(
   err: unknown,
   set: { status?: number | string },
 ): Record<string, unknown> {
-  if (err instanceof LaneError) {
+  if (err instanceof LaneError || err instanceof ProofError) {
     set.status = err.status;
     return err.toBody();
   }
@@ -100,7 +108,7 @@ export function laneErrorResponse(
 }
 
 export function createLaneRoutes(deps: LaneRouteDeps) {
-  const { laneDb, lanes, sessionDb, hostServices, cloudApply } = deps;
+  const { laneDb, lanes, sessionDb, hostServices, cloudApply, proof } = deps;
   const git = deps.git ?? runGit;
 
   /** Local overlaps; "unavailable" rather than a false "no overlap". */
@@ -246,12 +254,17 @@ export function createLaneRoutes(deps: LaneRouteDeps) {
           ? sessionDb.getById(lane.sessionId)
           : null;
         try {
+          const pack = proof
+            ? await proof.beforeFinish(params.id, {
+                skipChecks: body?.skipChecks === true,
+              })
+            : null;
           const result = await lanes.finish(params.id, {
             confirm: body?.confirm,
             sessionBusy: session?.status === "processing",
           });
           laneEnded(params.id);
-          return result;
+          return pack ? { ...result, proofPackId: pack.id } : result;
         } catch (err) {
           return laneErrorResponse(err, set);
         }
@@ -261,6 +274,7 @@ export function createLaneRoutes(deps: LaneRouteDeps) {
         body: t.Optional(
           t.Object({
             confirm: t.Optional(t.String()),
+            skipChecks: t.Optional(t.Boolean()),
           }),
         ),
       },

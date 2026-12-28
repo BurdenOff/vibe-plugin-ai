@@ -133,6 +133,7 @@ interface World {
   clock: { ms: number };
   audit: Array<{ event: string; payload?: Record<string, unknown> }>;
   proofRoutes: boolean;
+  packReads: string[];
   /** Every call the service made to the plugin's own routes. */
   calls: Array<{
     method: string;
@@ -145,7 +146,7 @@ async function world(
   opts: {
     maxLanes?: string;
     storage?: StorageProvider;
-    proof?: "passed" | "none";
+    proof?: "passed" | "none" | "already_running";
   } = {},
 ): Promise<World> {
   const storage = opts.storage ?? createMockStorage();
@@ -188,8 +189,18 @@ async function world(
   let call: InternalCall | null = null;
   // Proof checks (BOFF-23754) answer only when the test asks for them.
   let packs = 0;
+  const packReads: string[] = [];
   const proofRoutes = new Elysia()
     .post("/proof/runs", ({ set }) => {
+      if (opts.proof === "already_running") {
+        set.status = 409;
+        return {
+          error: "The checks of this lane are already running.",
+          code: "PROOF_RUN_ACTIVE",
+          nextStep: "Wait for them to end, or cancel the run.",
+          packId: "pack-user",
+        };
+      }
       if (opts.proof !== "passed") {
         set.status = 404;
         return "NOT_FOUND";
@@ -198,7 +209,10 @@ async function world(
       packs += 1;
       return { id: `pack-${packs}`, status: "running" };
     })
-    .get("/proof/packs/:id", () => ({ status: "passed", passed: true }));
+    .get("/proof/packs/:id", ({ params }) => {
+      packReads.push(params.id);
+      return { status: "passed", passed: true };
+    });
   const app = new Elysia()
     .use(
       createSessionRoutes({
@@ -251,6 +265,7 @@ async function world(
     audit,
     proofRoutes: opts.proof === "passed",
     calls,
+    packReads,
   };
 }
 
@@ -488,6 +503,22 @@ describe("bake-off routes (BOFF-23751)", () => {
     expect(entrantsOf(got.json)[0]?.status).toBe("timed_out");
     expect(w.claude.cancelled).toEqual([String(e1?.sessionId)]);
     expect(got.json["status"]).toBe("finished");
+  });
+
+  it("follows a run of the lane's checks that someone else already started", async () => {
+    const w = await world({ proof: "already_running" });
+    w.claude.writes = { file: "b.txt", text: "claude\n" };
+    w.codex.writes = { file: "c.txt", text: "codex\n" };
+    const res = await http(w, "POST", "/bakeoffs", startBody());
+    const id = String(res.json["id"]);
+    w.claude.done.resolve({ content: "ok" });
+    w.codex.done.resolve({ content: "ok" });
+    await settle();
+    await w.service.tick();
+    await w.service.tick();
+    const got = await http(w, "GET", `/bakeoffs/${id}`);
+    expect(entrantsOf(got.json)[0]?.proof.state).toBe("passed");
+    expect(w.packReads).toContain("pack-user");
   });
 
   it("asks before discarding the other lanes' work, then keeps the winner and every branch", async () => {
