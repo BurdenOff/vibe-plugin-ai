@@ -579,6 +579,128 @@ describe("ProofService runs", () => {
     expect(pack.counts.skipped).toBe(1);
   });
 
+  it("lets only one of two runs started together on a lane go ahead", async () => {
+    let calls = 0;
+    const s = await setup({
+      runCheck: async (_argv, opts) => {
+        calls += 1;
+        let resolveRun: () => void = () => undefined;
+        const done = new Promise<void>((r) => {
+          resolveRun = r;
+        });
+        opts.onStart?.(() => resolveRun());
+        await done;
+        return {
+          exitCode: null,
+          timedOut: false,
+          cancelled: true,
+          output: "",
+          outputBytes: 0,
+          startError: null,
+          program: "/usr/bin/one",
+          programInWorktree: false,
+        };
+      },
+    });
+    await s.proof.saveSettings({
+      vibeId: "vibe-1",
+      checks: [{ name: "One", command: "one" }],
+    });
+    // Neither call is awaited before the other starts, as when the Proof
+    // dialog and the Finish lane dialog ask at the same moment.
+    const results = await Promise.allSettled([
+      s.proof.startRun(s.laneId),
+      s.proof.startRun(s.laneId),
+    ]);
+    const started = results.filter((r) => r.status === "fulfilled");
+    const refused = results.filter((r) => r.status === "rejected");
+    expect(started).toHaveLength(1);
+    expect(refused).toHaveLength(1);
+    const first = started[0];
+    if (first?.status !== "fulfilled") throw new Error("no run started");
+    expect(
+      refused[0]?.status === "rejected" && refused[0].reason,
+    ).toMatchObject({
+      code: "PROOF_RUN_ACTIVE",
+      details: { packId: first.value.id },
+    });
+    await Bun.sleep(50);
+    expect(calls).toBe(1);
+    expect(s.packDb.all().filter((p) => p.laneId === s.laneId)).toHaveLength(1);
+    await s.proof.cancel(first.value.id);
+  });
+
+  it("keeps the agent's limit when runs on several lanes start together", async () => {
+    const stops: Array<() => void> = [];
+    const s = await setup({
+      runCheck: async (_argv, opts) => {
+        let resolveRun: () => void = () => undefined;
+        const done = new Promise<void>((r) => {
+          resolveRun = r;
+        });
+        opts.onStart?.(() => resolveRun());
+        stops.push(() => resolveRun());
+        await done;
+        return {
+          exitCode: null,
+          timedOut: false,
+          cancelled: true,
+          output: "",
+          outputBytes: 0,
+          startError: null,
+          program: "/usr/bin/one",
+          programInWorktree: false,
+        };
+      },
+    });
+    await s.proof.saveSettings({
+      vibeId: "vibe-1",
+      checks: [{ name: "One", command: "one" }],
+    });
+    const more = await Promise.all(
+      ["proof-b", "proof-c"].map((name) =>
+        s.lanes.create({
+          repoPath: repo,
+          name,
+          vibeId: "vibe-1",
+          createdByUserId: null,
+        }),
+      ),
+    );
+    const laneIds = [s.laneId, ...more.map((l) => l.id)];
+    const results = await Promise.allSettled(
+      laneIds.map((id) => s.proof.startRun(id)),
+    );
+    const started = results.filter((r) => r.status === "fulfilled");
+    const refused = results.filter((r) => r.status === "rejected");
+    expect(started).toHaveLength(2);
+    expect(refused).toHaveLength(1);
+    expect(
+      refused[0]?.status === "rejected" && refused[0].reason,
+    ).toMatchObject({ code: "PROOF_BUSY" });
+    await s.proof.stopAll();
+  });
+
+  it("frees the lane again when setting up a run fails", async () => {
+    const s = await setup();
+    await s.proof.saveSettings({
+      vibeId: "vibe-1",
+      checks: [{ name: "Ok", command: `${BUN} -e "process.exit(0)"` }],
+    });
+    const original = s.packDb.putDurable.bind(s.packDb);
+    let failNext = true;
+    s.packDb.putDurable = async (pack: ProofPack) => {
+      if (failNext) {
+        failNext = false;
+        throw new Error("disk full");
+      }
+      return original(pack);
+    };
+    await expect(s.proof.startRun(s.laneId)).rejects.toThrow("disk full");
+    const pack = await runToEnd(s);
+    expect(pack.status).toBe("passed");
+  });
+
   it("refuses a lane that belongs to no vibe", async () => {
     const s = await setup({ vibeId: null });
     await expect(s.proof.startRun(s.laneId)).rejects.toMatchObject({

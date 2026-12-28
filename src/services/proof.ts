@@ -736,19 +736,25 @@ export class ProofService {
     return checks;
   }
 
+  private activeRunForLane(laneId: string): ActiveRun | null {
+    for (const run of this.active.values()) {
+      if (run.laneId === laneId) return run;
+    }
+    return null;
+  }
+
   /** Start the vibe's checks on a lane; returns the new pack at once. */
   async startRun(laneId: string): Promise<ProofPackView> {
     const lane = this.requireOpenLane(laneId);
     const checks = this.checksFor(lane);
-    for (const run of this.active.values()) {
-      if (run.laneId === laneId) {
-        throw new ProofError(
-          "PROOF_RUN_ACTIVE",
-          "The checks of this lane are already running.",
-          "Wait for them to end, or cancel the run.",
-          { packId: run.packId },
-        );
-      }
+    const activeRun = this.activeRunForLane(laneId);
+    if (activeRun) {
+      throw new ProofError(
+        "PROOF_RUN_ACTIVE",
+        "The checks of this lane are already running.",
+        "Wait for them to end, or cancel the run.",
+        { packId: activeRun.packId },
+      );
     }
     if (this.active.size >= PROOF_MAX_RUNS_PER_AGENT) {
       throw new ProofError(
@@ -760,11 +766,59 @@ export class ProofService {
     const settings = lane.vibeId
       ? this.getSettings(lane.vibeId)
       : defaultProofSettings("");
+
+    // Reserve the lane's slot before the first await. The checks above and
+    // this reservation run in one synchronous step, so two requests for the
+    // same lane that arrive together cannot both pass them, and the agent's
+    // limit cannot be exceeded while a run is still being set up.
+    const packId = randomUUID();
+    let resolveDone: () => void = () => undefined;
+    const run: ActiveRun = {
+      packId,
+      laneId: lane.id,
+      cancelRequested: false,
+      stop: null,
+      done: new Promise<void>((r) => {
+        resolveDone = r;
+      }),
+    };
+    this.active.set(packId, run);
+
+    let pack: ProofPack;
+    try {
+      pack = await this.preparePack(lane, checks, settings, packId);
+    } catch (err) {
+      this.active.delete(packId);
+      resolveDone();
+      throw err;
+    }
+
+    void this.execute(pack, run)
+      .catch((err: unknown) =>
+        this.logger?.warn(
+          "ai-proof",
+          `Proof run ${pack.id} ended with an error: ${String(err)}`,
+        ),
+      )
+      .finally(() => {
+        this.active.delete(pack.id);
+        resolveDone();
+      });
+    return this.view(pack);
+  }
+
+  /** Record the new running pack; the caller has reserved its slot. */
+  private async preparePack(
+    lane: LaneRecord,
+    checks: ProofCheck[],
+    settings: ProofSettings,
+    packId: string,
+  ): Promise<ProofPack> {
     const state = await workingCopyState(lane.worktreePath, this.git);
     const diff = await diffSummary(lane, this.git);
     const now = this.now();
     const pack: ProofPack = {
-      id: randomUUID(),
+      id: packId,
       vibeId: lane.vibeId,
       laneId: lane.id,
       sessionId: lane.sessionId,
@@ -803,30 +857,7 @@ export class ProofService {
     };
     await this.packDb.putDurable(pack);
     await this.packDb.trimLane(lane.id, PROOF_MAX_PACKS_PER_LANE);
-
-    let resolveDone: () => void = () => undefined;
-    const run: ActiveRun = {
-      packId: pack.id,
-      laneId: lane.id,
-      cancelRequested: false,
-      stop: null,
-      done: new Promise<void>((r) => {
-        resolveDone = r;
-      }),
-    };
-    this.active.set(pack.id, run);
-    void this.execute(pack, run)
-      .catch((err: unknown) =>
-        this.logger?.warn(
-          "ai-proof",
-          `Proof run ${pack.id} ended with an error: ${String(err)}`,
-        ),
-      )
-      .finally(() => {
-        this.active.delete(pack.id);
-        resolveDone();
-      });
-    return this.view(pack);
+    return pack;
   }
 
   private async execute(pack: ProofPack, run: ActiveRun): Promise<void> {
@@ -1063,15 +1094,17 @@ export class ProofService {
     if (settings.checks.length === 0 || !settings.requireBeforeFinish) {
       return null;
     }
-    const latest = this.packDb.latestForLane(laneId);
-    if (latest && this.active.has(latest.id)) {
+    // A run counts from its reservation on, also before its pack is written.
+    const activeRun = this.activeRunForLane(laneId);
+    if (activeRun) {
       throw new ProofError(
         "PROOF_RUN_ACTIVE",
         "The checks of this lane are still running.",
         "Wait for them to end, then finish the lane.",
-        { packId: latest.id },
+        { packId: activeRun.packId },
       );
     }
+    const latest = this.packDb.latestForLane(laneId);
     const latestView =
       latest && latest.status !== "interrupted"
         ? await this.view(latest)

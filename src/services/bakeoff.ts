@@ -1115,6 +1115,17 @@ export class BakeoffService {
           packId: null,
           detail: errorText(res.json, "This vibe has no proof checks."),
         };
+      } else if (
+        res.json["code"] === "PROOF_RUN_ACTIVE" &&
+        typeof res.json["packId"] === "string"
+      ) {
+        // Someone already runs this lane's checks (for example from the
+        // Proof dialog): follow that run instead of starting a second one.
+        e.proof = {
+          state: "running",
+          packId: res.json["packId"],
+          detail: null,
+        };
       } else if (res.json["code"] === "PROOF_BUSY") {
         return false; // Try again on the next pass.
       } else {
