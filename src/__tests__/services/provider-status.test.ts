@@ -174,6 +174,41 @@ describe("ProviderStatusTracker", () => {
     expect(tracker.get("gemini")?.stale).toBeUndefined();
   });
 
+  it("does not let a given-up check overwrite a newer answer (BOFF-36504)", async () => {
+    let now = 1_000;
+    const answers: Array<(v: { ok: boolean; message?: string }) => void> = [];
+    const tracker = new ProviderStatusTracker({
+      ttlMs: 0,
+      timeoutMs: 20,
+      abandonAfterMs: 50,
+      now: () => now,
+    });
+    const entry = {
+      name: "cursor",
+      provider: {
+        healthCheck: () =>
+          new Promise<{ ok: boolean; message?: string }>((r) => {
+            answers.push(r);
+          }),
+      },
+    };
+    // First check hangs and is given up; a second one starts later.
+    await tracker.refresh([entry]);
+    now += 100;
+    await tracker.refresh([entry]);
+    expect(answers.length).toBe(2);
+    // The newer check answers first, then the old one answers late.
+    answers[1]?.({ ok: true, message: "Cursor CLI 2026.12" });
+    await new Promise((r) => setTimeout(r, 0));
+    answers[0]?.({ ok: false, message: "Cursor CLI not available" });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(tracker.get("cursor")).toMatchObject({
+      installed: true,
+      ready: true,
+      message: "Cursor CLI 2026.12",
+    });
+  });
+
   it("treats a provider's own STATUS_CHECK_TIMEOUT like a timeout, not like a missing tool", async () => {
     let first = true;
     const tracker = new ProviderStatusTracker({ ttlMs: 0 });

@@ -187,7 +187,12 @@ export class ProviderStatusTracker {
   private readonly now: () => number;
   private readonly cache = new Map<
     string,
-    { at: number; value: ProviderReadiness }
+    {
+      at: number;
+      /** When the check that produced this answer started. */
+      startedAt: number;
+      value: ProviderReadiness;
+    }
   >();
   private readonly running = new Map<string, RunningCheck>();
 
@@ -258,9 +263,15 @@ export class ProviderStatusTracker {
         if (this.running.get(entry.name) === check) {
           this.running.delete(entry.name);
         }
+        // A check that was given up can still answer, after a newer check
+        // has already stored its answer: the older answer must not replace
+        // the newer one.
+        const stored = this.cache.get(entry.name);
+        if (stored && stored.startedAt > check.startedAt) return;
         if (outcome.kind === "report") {
           this.cache.set(entry.name, {
             at: this.now(),
+            startedAt: check.startedAt,
             value: {
               ...outcome.report,
               checkedAt: new Date(this.now()).toISOString(),
@@ -280,7 +291,7 @@ export class ProviderStatusTracker {
     const cached = this.cache.get(name);
     if (cached) {
       this.cache.set(name, {
-        at: cached.at,
+        ...cached,
         value: { ...cached.value, stale: true },
       });
     }
