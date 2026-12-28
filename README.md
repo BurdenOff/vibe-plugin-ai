@@ -82,6 +82,20 @@ vibe ai sdk claude -- --prompt "hello"   # one non-interactive prompt
 
 `vibe ai run` and `vibe ai sdk` ask the agent, which has the AI providers and the session manager (`/api/ai/run/*`). They talk to the agent this CLI targets; pass `--agent-url http://localhost:<port>` for another local agent (`vibe list` shows the ports). Errors name the next step: an unknown harness lists the ones the agent can run, and a session already running another harness exits 2 with the `vibe session kill` command. Reach the started session with `vibe session attach <name>`.
 
+### Prompts, contexts, sessions and stats on this agent
+
+```bash
+vibe ai prompts list                      # prompt templates stored on the agent (--category, --shared, --limit)
+vibe ai prompts search "review"           # search by name and content
+vibe ai prompts show <id>                 # one template with its variables
+vibe ai contexts list --type markdown_doc # contexts stored on the agent (--search, --limit)
+vibe ai contexts show <id>                # one context with its content
+vibe ai sessions list --status error      # AI sessions of the agent
+vibe ai stats                             # sessions, requests and tokens
+```
+
+These commands read from the running agent (`/api/ai/prompts`, `/api/ai/contexts`, `/api/ai/sessions`, `/api/ai/stats/overview`), so they show the same records as the web app. Every one takes `--json`, `--plain` and `--agent-url`. When the agent is not running they say so and name `vibe start`; an unknown ID names the list command; an unknown `--type`, `--status` or `--category` lists the accepted values.
+
 ## Sessions from the web app
 
 The plugin serves the AI workbench in the VibeControls web app through the
