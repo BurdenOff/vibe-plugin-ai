@@ -26,6 +26,7 @@ import type { SessionDatabase } from "../db/sessions.js";
 import {
   sha256Hex,
   type InstructionManifestDatabase,
+  type ManagedInstructionEntry,
 } from "../db/instruction-manifest.js";
 import {
   resolveContainedInstructionFile,
@@ -60,6 +61,28 @@ const CANONICAL = new Set(["AGENTS.md", "CLAUDE.md", "GEMINI.md"]);
 interface ResolvedWorkingDirInput {
   workingDir: string;
   sessionRoot?: string;
+  /**
+   * Set when the folder is the agent's own folder, used because the session
+   * has no working folder: the id of that session. Other such sessions use
+   * the same folder, so its files are tracked per session (BOFF-25847).
+   */
+  sharedSessionId?: string;
+}
+
+/** Answer of a sync or write that would replace another session's file. */
+export function sharedFolderConflictReason(filename: string): string {
+  return `'${filename}' in the agent's folder holds the instructions of another session that has no working folder of its own. Give this session its own working folder, or pass force=true to replace the file for both sessions.`;
+}
+
+/**
+ * The sessions that keep a file in the agent's shared folder once
+ * `sessionId` no longer asks for it.
+ */
+export function remainingSessionIds(
+  entry: ManagedInstructionEntry | null,
+  sessionId: string,
+): string[] {
+  return (entry?.sessionIds ?? []).filter((id) => id !== sessionId);
 }
 
 /**
@@ -95,9 +118,15 @@ export function resolveWorkingDirInput(
   // A session started without a working folder (the web app's New Session
   // defaults) runs its AI tool in the agent's own folder: deliver the files
   // there, the place the tool reads them from (BOFF-25847).
-  if (sessionKnown) {
+  if (sessionKnown && sessionId) {
     const fallback = defaultWorkingDirectory().trim();
-    if (fallback) return { workingDir: fallback, sessionRoot: fallback };
+    if (fallback) {
+      return {
+        workingDir: fallback,
+        sessionRoot: fallback,
+        sharedSessionId: sessionId,
+      };
+    }
   }
   return null;
 }
@@ -106,7 +135,10 @@ export interface InstructionSyncConflict {
   filename: string;
   path: string;
   code:
-    "UNMANAGED_FILE_CONFLICT" | "LOCAL_MODIFICATION_CONFLICT" | "UNSAFE_PATH";
+    | "UNMANAGED_FILE_CONFLICT"
+    | "LOCAL_MODIFICATION_CONFLICT"
+    | "SHARED_FOLDER_CONFLICT"
+    | "UNSAFE_PATH";
   reason: string;
   managed: boolean;
 }
@@ -187,6 +219,7 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
           }
 
           const newHash = sha256Hex(body.content);
+          const shared = wdInput.sharedSessionId;
           const manifestEntry =
             manifestDb?.getFile(rootRealPath, target.filename) ?? null;
 
@@ -231,12 +264,33 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
               };
             }
 
+            if (
+              shared &&
+              manifestEntry &&
+              diskHash !== newHash &&
+              remainingSessionIds(manifestEntry, shared).length > 0 &&
+              !body.force
+            ) {
+              set.status = 409;
+              return {
+                error: sharedFolderConflictReason(target.filename),
+                code: "SHARED_FOLDER_CONFLICT",
+                filename: target.filename,
+                path: target.filePath,
+                managed: true,
+              };
+            }
+
             if (manifestEntry && diskHash === newHash) {
               const now = new Date().toISOString();
+              const joinsShared =
+                shared !== undefined &&
+                !(manifestEntry.sessionIds ?? []).includes(shared);
               if (
                 manifestDb &&
                 (body.sourceId !== manifestEntry.sourceId ||
-                  body.sourceScope !== manifestEntry.sourceScope)
+                  body.sourceScope !== manifestEntry.sourceScope ||
+                  joinsShared)
               ) {
                 await manifestDb.upsertFileDurable(rootRealPath, {
                   filename: target.filename,
@@ -244,6 +298,14 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
                   bytes: contentBytes,
                   sourceId: body.sourceId ?? manifestEntry.sourceId,
                   sourceScope: body.sourceScope ?? manifestEntry.sourceScope,
+                  ...(shared
+                    ? {
+                        sessionIds: [
+                          ...(manifestEntry.sessionIds ?? []),
+                          shared,
+                        ],
+                      }
+                    : {}),
                   now,
                 });
               }
@@ -270,6 +332,7 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
                 bytes: contentBytes,
                 sourceId: body.sourceId,
                 sourceScope: body.sourceScope,
+                ...(shared ? { sessionIds: [shared] } : {}),
                 now,
               });
             }
@@ -428,6 +491,7 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
           }
 
           const syncedAt = new Date().toISOString();
+          const shared = wdInput.sharedSessionId;
           const written: string[] = [];
           const updated: string[] = [];
           const unchanged: string[] = [];
@@ -489,7 +553,47 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
                 continue;
               }
 
+              if (
+                shared &&
+                manifestEntry &&
+                diskHash !== newHash &&
+                remainingSessionIds(manifestEntry, shared).length > 0 &&
+                !body.force
+              ) {
+                const reason = sharedFolderConflictReason(item.filename);
+                conflicts.push({
+                  filename: item.filename,
+                  path: item.filePath,
+                  code: "SHARED_FOLDER_CONFLICT",
+                  reason,
+                  managed: true,
+                });
+                results.push({
+                  filename: item.filename,
+                  path: item.filePath,
+                  status: "conflict",
+                  managed: true,
+                  reason,
+                });
+                continue;
+              }
+
               if (manifestEntry && diskHash === newHash) {
+                if (
+                  shared &&
+                  manifestDb &&
+                  !(manifestEntry.sessionIds ?? []).includes(shared)
+                ) {
+                  await manifestDb.upsertFileDurable(rootRealPath, {
+                    filename: item.filename,
+                    contentHash: manifestEntry.contentHash,
+                    bytes: manifestEntry.bytes,
+                    sourceId: manifestEntry.sourceId,
+                    sourceScope: manifestEntry.sourceScope,
+                    sessionIds: [...(manifestEntry.sessionIds ?? []), shared],
+                    now: syncedAt,
+                  });
+                }
                 unchanged.push(item.filename);
                 results.push({
                   filename: item.filename,
@@ -511,6 +615,14 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
                 bytes: item.bytes,
                 sourceId: item.sourceId,
                 sourceScope: item.sourceScope,
+                ...(shared
+                  ? {
+                      sessionIds:
+                        manifestEntry?.contentHash === newHash
+                          ? [...(manifestEntry.sessionIds ?? []), shared]
+                          : [shared],
+                    }
+                  : {}),
                 now: syncedAt,
               });
             }
@@ -547,6 +659,25 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
             const tracked = manifestDb.listFiles(rootRealPath);
             for (const entry of tracked) {
               if (incomingNames.has(entry.filename)) continue;
+
+              // In the agent's shared folder, prune only what this session
+              // asked for, and keep a file another session still uses.
+              if (shared) {
+                if (!(entry.sessionIds ?? []).includes(shared)) continue;
+                const others = remainingSessionIds(entry, shared);
+                if (others.length > 0) {
+                  await manifestDb.upsertFileDurable(rootRealPath, {
+                    filename: entry.filename,
+                    contentHash: entry.contentHash,
+                    bytes: entry.bytes,
+                    sourceId: entry.sourceId,
+                    sourceScope: entry.sourceScope,
+                    sessionIds: others,
+                    now: syncedAt,
+                  });
+                  continue;
+                }
+              }
 
               let target: {
                 filename: string;
@@ -835,6 +966,30 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
                   managed: true,
                 };
               }
+            }
+          }
+
+          // Another session without a working folder still uses this file
+          // in the agent's folder: stop tracking it for this session only.
+          const shared = wdInput.sharedSessionId;
+          if (shared && manifestDb && manifestEntry && !body.force) {
+            const others = remainingSessionIds(manifestEntry, shared);
+            if (others.length > 0) {
+              await manifestDb.upsertFileDurable(rootRealPath, {
+                filename: manifestEntry.filename,
+                contentHash: manifestEntry.contentHash,
+                bytes: manifestEntry.bytes,
+                sourceId: manifestEntry.sourceId,
+                sourceScope: manifestEntry.sourceScope,
+                sessionIds: others,
+              });
+              return {
+                success: true,
+                filename: target.filename,
+                path: target.filePath,
+                removed: false,
+                keptForOtherSessions: others.length,
+              };
             }
           }
 

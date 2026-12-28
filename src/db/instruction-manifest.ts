@@ -26,6 +26,13 @@ export interface ManagedInstructionEntry {
   sourceId?: string;
   /** Optional scope label (e.g. "agent" | "vibe" | "manual"). */
   sourceScope?: string;
+  /**
+   * Sessions without a working folder of their own share the agent's folder
+   * (BOFF-25847). For a file there, the ids of the sessions that asked for
+   * it, so one session never replaces or prunes another session's rules.
+   * Absent for files in a session's own working folder.
+   */
+  sessionIds?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -95,6 +102,9 @@ export class InstructionManifestDatabase {
       ...(entry.sourceId !== undefined ? { sourceId: entry.sourceId } : {}),
       ...(entry.sourceScope !== undefined
         ? { sourceScope: entry.sourceScope }
+        : {}),
+      ...(entry.sessionIds !== undefined && entry.sessionIds.length > 0
+        ? { sessionIds: [...new Set(entry.sessionIds)].sort() }
         : {}),
       createdAt: prevEntry?.createdAt ?? now,
       updatedAt: now,
