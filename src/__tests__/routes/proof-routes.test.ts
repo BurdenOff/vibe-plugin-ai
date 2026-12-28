@@ -56,6 +56,7 @@ interface Handler {
 async function harness(): Promise<{
   app: Handler;
   proof: ProofService;
+  lanes: LaneService;
   laneId: string;
   worktree: string;
 }> {
@@ -91,7 +92,13 @@ async function harness(): Promise<{
   const app = new Elysia()
     .use(createLaneRoutes({ laneDb, lanes, sessionDb, proof }))
     .use(createProofRoutes({ proof }));
-  return { app, proof, laneId: lane.id, worktree: lane.worktreePath };
+  return {
+    app,
+    proof,
+    lanes,
+    laneId: lane.id,
+    worktree: lane.worktreePath,
+  };
 }
 
 async function call(
@@ -211,6 +218,42 @@ describe("proof routes", () => {
       passed: false,
       trigger: "finish_without_checks",
     });
+  });
+
+  it("keeps the contract the bake-off uses (BOFF-23751)", async () => {
+    // src/services/bakeoff.ts calls these routes in-process: a missing
+    // vibe check answers PROOF_NO_CHECKS, a start answers 202 with an id,
+    // and a pack read carries `status` and a boolean `passed`.
+    const { app, proof, laneId } = await harness();
+    const none = await call(app, "POST", "/proof/runs", { laneId });
+    expect(none.json["code"]).toBe("PROOF_NO_CHECKS");
+
+    await call(app, "POST", "/proof/settings", {
+      vibeId: "vibe-1",
+      checks: [{ name: "Fail", command: `${BUN} -e "process.exit(3)"` }],
+    });
+    const started = await call(app, "POST", "/proof/runs", { laneId });
+    expect(started.status).toBe(202);
+    expect(typeof started.json["id"]).toBe("string");
+    const id = String(started.json["id"]);
+    await proof.waitFor(id);
+    const read = await call(app, "GET", `/proof/packs/${id}`);
+    expect(read.status).toBe(200);
+    expect(read.json["status"]).toBe("failed");
+    expect(read.json["passed"]).toBe(false);
+  });
+
+  it("gates only the finish route, not LaneService.finish used by bake-offs", async () => {
+    const { app, lanes, laneId, worktree } = await harness();
+    await call(app, "POST", "/proof/settings", {
+      vibeId: "vibe-1",
+      checks: [{ name: "Ok", command: `${BUN} -e "0"` }],
+    });
+    const refused = await call(app, "POST", `/lanes/${laneId}/finish`, {});
+    expect(refused.json["code"]).toBe("LANE_CHECKS_NOT_RUN");
+    const result = await lanes.finish(laneId);
+    expect(result.lane.status).toBe("finished");
+    expect(existsSync(worktree)).toBe(false);
   });
 
   it("answers unknown packs and lanes with a next step", async () => {
