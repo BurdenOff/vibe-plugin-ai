@@ -243,7 +243,7 @@ describe("proof routes", () => {
     expect(read.json["passed"]).toBe(false);
   });
 
-  it("gates only the finish route, not LaneService.finish used by bake-offs", async () => {
+  it("gates the finish route only; LaneService.finish (the bake-off fallback without routes) is not gated", async () => {
     const { app, lanes, laneId, worktree } = await harness();
     await call(app, "POST", "/proof/settings", {
       vibeId: "vibe-1",

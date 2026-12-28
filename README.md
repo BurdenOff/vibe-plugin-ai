@@ -566,10 +566,10 @@ working copy, so a reviewer does not have to run everything again.
 - When a vibe has checks, `POST /api/ai/lanes/:id/finish` refuses with
   `LANE_CHECKS_NOT_RUN` until a pack ran on the current code. Send
   `skipChecks: true` to finish anyway; the pack then lists every check as
-  skipped. Turn this off with `requireBeforeFinish: false`. Only this
-  route is gated: a bake-off that finishes the lanes it did not pick does
-  so without a pack, because those lanes are kept as branches and nothing
-  of them is merged.
+  skipped. Turn this off with `requireBeforeFinish: false`. A bake-off
+  finishes the lanes it did not pick through this route with
+  `skipChecks: true`, so each of them gets a skipped pack; their branches
+  are kept and nothing of them is merged.
 - Packs are kept on the agent, with the AI sessions they belong to, for 30
   days by default (`retentionDays`, 1 to 365), and at most 20 per lane. A run
   cut short by an agent restart is marked `interrupted`.
