@@ -32,6 +32,9 @@ import {
 import { SessionGitTracker } from "./services/session-git.js";
 import { createLaneRoutes } from "./routes/lanes.js";
 import { CloudApplyService } from "./services/cloud-apply.js";
+import { ProofPackDatabase, ProofSettingsDatabase } from "./db/proof.js";
+import { ProofService } from "./services/proof.js";
+import { createProofRoutes } from "./routes/proof.js";
 import { createPromptRoutes } from "./routes/prompts.js";
 import { createContextRoutes } from "./routes/contexts.js";
 import { createSessionRoutes } from "./routes/sessions.js";
@@ -492,6 +495,10 @@ export const createPlugin: VibePluginFactory = (
   let laneTracker: LaneTracker | null = null;
   let sessionGitDb: SessionGitDatabase | null = null;
   let gitTracker: SessionGitTracker | null = null;
+  // Proof packs (BOFF-23754): checks the agent runs itself on a lane.
+  let proofSettingsDb: ProofSettingsDatabase | null = null;
+  let proofPackDb: ProofPackDatabase | null = null;
+  let proofService: ProofService | null = null;
   let queueProcessor: QueueProcessor | null = null;
   // AI tool posture (BOFF-23757): reports only while the owner shares it.
   let postureReporter: AiPostureReporter | null = null;
@@ -540,6 +547,8 @@ export const createPlugin: VibePluginFactory = (
         laneDb,
         bakeoffDb,
         sessionGitDb,
+        proofSettingsDb,
+        proofPackDb,
         promptDb,
         contextDb,
         sessionDb,
@@ -584,7 +593,10 @@ export const createPlugin: VibePluginFactory = (
       bakeoffDb &&
       bakeoffService &&
       sessionGitDb &&
-      gitTracker
+      gitTracker &&
+      proofSettingsDb &&
+      proofPackDb &&
+      proofService
     ) {
       return false;
     }
@@ -664,6 +676,14 @@ export const createPlugin: VibePluginFactory = (
     sessionDb.onPurge((id) => tracker.forget(id));
     sessionGitDb = gitDb;
     gitTracker = tracker;
+    proofSettingsDb = new ProofSettingsDatabase(storage, kvLogger);
+    proofPackDb = new ProofPackDatabase(storage, kvLogger);
+    proofService = new ProofService({
+      settingsDb: proofSettingsDb,
+      packDb: proofPackDb,
+      laneDb,
+      logger: kvLogger,
+    });
     return true;
   };
 
@@ -927,6 +947,21 @@ export const createPlugin: VibePluginFactory = (
       postureReporter = new AiPostureReporter(hs);
       postureReporter.start();
 
+      // Proof packs (BOFF-23754): runs cut short by the restart are marked
+      // interrupted; packs past their retention are removed.
+      if (proofService) {
+        try {
+          const proofScan = await proofService.recover();
+          if (proofScan.interrupted > 0 || proofScan.expired > 0) {
+            log.info(
+              `Proof packs: ${proofScan.interrupted} interrupted by the restart, ${proofScan.expired} expired and removed`,
+            );
+          }
+        } catch (err) {
+          log.warn(`Proof pack recovery failed: ${String(err)}`);
+        }
+      }
+
       log.info("AI orchestration hub started — all databases hydrated");
     },
     onShutdown: () => {
@@ -996,6 +1031,14 @@ export const createPlugin: VibePluginFactory = (
       laneService = null;
       sessionGitDb = null;
       gitTracker = null;
+      if (proofService) {
+        // Stop running checks with the agent; their packs are recorded as
+        // cancelled.
+        void proofService.stopAll();
+        proofService = null;
+      }
+      proofSettingsDb = null;
+      proofPackDb = null;
 
       hostServicesRef = null;
     },
@@ -1055,6 +1098,7 @@ export const createPlugin: VibePluginFactory = (
       }
       const lanesDb = requireDb(laneDb, "LaneDatabase");
       const lanes = requireDb(laneService, "LaneService");
+      const proof = requireDb(proofService, "ProofService");
 
       const gitDb = requireDb(sessionGitDb, "SessionGitDatabase");
       const tracker = requireDb(gitTracker, "SessionGitTracker");
@@ -1125,7 +1169,9 @@ export const createPlugin: VibePluginFactory = (
           }),
           sessionDb: getSessionDb(),
           hostServices: deps?.hostServices,
+          proof,
         }),
+        createProofRoutes({ proof }),
         createDispatchRoutes({
           dispatchDb: getDispatchDb(),
           promptDb: getPromptDb(),
