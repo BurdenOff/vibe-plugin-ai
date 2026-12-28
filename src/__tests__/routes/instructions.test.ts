@@ -651,6 +651,133 @@ describe("BOFF-25847: /instructions & /instructions/sync safety", () => {
     }
   });
 
+  it("forgets a purged session in the shared folder: no conflict for the next session, and prune removes its files", async () => {
+    const agentHome = mkdtempSync(join(tmpdir(), "vibe-instr-shared-purge-"));
+    try {
+      const homeApp = createInstructionRoutes({
+        sessionDb,
+        manifestDb,
+        defaultWorkingDirectory: () => agentHome,
+      });
+      const post = (path: string, payload: Record<string, unknown>) =>
+        homeApp.handle(
+          new Request(`http://localhost${path}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          }),
+        );
+      const newSession = (name: string) =>
+        sessionDb.create({
+          name,
+          agentType: "claude",
+          providerPlugin: "claude",
+          config: {},
+        });
+      const a = await newSession("a");
+      const b = await newSession("b");
+      const agents = join(agentHome, "AGENTS.md");
+      const gemini = join(agentHome, "GEMINI.md");
+
+      const first = await post("/instructions/sync", {
+        sessionId: a.id,
+        files: [
+          { filename: "AGENTS.md", content: "# A" },
+          { filename: "GEMINI.md", content: "# A only" },
+        ],
+      });
+      expect(first.status).toBe(200);
+      await sessionDb.purge(a.id);
+
+      // B asks for other text: A is gone, so nothing blocks it.
+      const synced = await post("/instructions/sync", {
+        sessionId: b.id,
+        files: [{ filename: "AGENTS.md", content: "# B" }],
+      });
+      expect(synced.status).toBe(200);
+      const body = (await synced.json()) as {
+        conflicts: unknown[];
+        updated: string[];
+      };
+      expect(body.conflicts).toEqual([]);
+      expect(body.updated).toEqual(["AGENTS.md"]);
+      expect(readFileSync(agents, "utf8")).toBe("# B");
+      // A's file that nobody asks for any more is pruned in the same call.
+      expect(existsSync(gemini)).toBe(false);
+
+      const dir =
+        (
+          (await homeApp
+            .handle(
+              new Request(
+                `http://localhost/instructions?sessionId=${encodeURIComponent(b.id)}`,
+              ),
+            )
+            .then((r) => r.json())) as { workingDirectory?: string }
+        ).workingDirectory ?? agentHome;
+      expect(manifestDb.getFile(dir, "AGENTS.md")?.sessionIds).toEqual([b.id]);
+      expect(manifestDb.getFile(dir, "GEMINI.md")).toBeNull();
+
+      // B no longer wants the file: prune removes it.
+      const pruned = await post("/instructions/sync", {
+        sessionId: b.id,
+        files: [],
+      });
+      expect(pruned.status).toBe(200);
+      expect(existsSync(agents)).toBe(false);
+      expect(manifestDb.getFile(dir, "AGENTS.md")).toBeNull();
+    } finally {
+      rmSync(agentHome, { recursive: true, force: true });
+    }
+  });
+
+  it("lets a session delete a shared file that only a purged session also used", async () => {
+    const agentHome = mkdtempSync(
+      join(tmpdir(), "vibe-instr-shared-purge-del-"),
+    );
+    try {
+      const homeApp = createInstructionRoutes({
+        sessionDb,
+        manifestDb,
+        defaultWorkingDirectory: () => agentHome,
+      });
+      const ids: string[] = [];
+      for (const name of ["a", "b"]) {
+        const s = await sessionDb.create({
+          name,
+          agentType: "claude",
+          providerPlugin: "claude",
+          config: {},
+        });
+        ids.push(s.id);
+        const res = await homeApp.handle(
+          new Request("http://localhost/instructions/sync", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              sessionId: s.id,
+              files: [{ filename: "AGENTS.md", content: "# Shared" }],
+            }),
+          }),
+        );
+        expect(res.status).toBe(200);
+      }
+      await sessionDb.purge(ids[0] as string);
+      const del = await homeApp.handle(
+        new Request("http://localhost/instructions/delete", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ sessionId: ids[1], filename: "AGENTS.md" }),
+        }),
+      );
+      expect(del.status).toBe(200);
+      expect(((await del.json()) as { removed: boolean }).removed).toBe(true);
+      expect(existsSync(join(agentHome, "AGENTS.md"))).toBe(false);
+    } finally {
+      rmSync(agentHome, { recursive: true, force: true });
+    }
+  });
+
   it("says what to do when the session is not known on the agent", async () => {
     const res = await app.handle(
       new Request("http://localhost/instructions/sync", {

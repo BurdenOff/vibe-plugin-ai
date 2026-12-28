@@ -77,12 +77,33 @@ export function sharedFolderConflictReason(filename: string): string {
 /**
  * The sessions that keep a file in the agent's shared folder once
  * `sessionId` no longer asks for it.
+ *
+ * Only sessions that still exist on the agent count (`isLiveSession`): a
+ * purged session never blocks another session's sync with
+ * SHARED_FOLDER_CONFLICT, and never keeps its files from being pruned
+ * (BOFF-25847).
  */
 export function remainingSessionIds(
   entry: ManagedInstructionEntry | null,
   sessionId: string,
+  isLiveSession: (id: string) => boolean = () => true,
 ): string[] {
-  return (entry?.sessionIds ?? []).filter((id) => id !== sessionId);
+  return (entry?.sessionIds ?? []).filter(
+    (id) => id !== sessionId && isLiveSession(id),
+  );
+}
+
+/**
+ * True when a file in the agent's shared folder was asked for only by
+ * sessions that no longer exist. Nobody uses such a file any more, so the
+ * next prune in that folder removes it.
+ */
+export function isOrphanedSharedEntry(
+  entry: ManagedInstructionEntry,
+  isLiveSession: (id: string) => boolean,
+): boolean {
+  const ids = entry.sessionIds ?? [];
+  return ids.length > 0 && !ids.some((id) => isLiveSession(id));
 }
 
 /**
@@ -163,6 +184,12 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
   const { sessionDb, manifestDb } = deps;
   const defaultWorkingDirectory =
     deps.defaultWorkingDirectory ?? (() => process.cwd());
+  // Purged sessions drop out of the shared-folder bookkeeping (BOFF-25847).
+  const isLiveSession = (id: string): boolean => Boolean(sessionDb.getById(id));
+  const remaining = (
+    entry: ManagedInstructionEntry | null,
+    sessionId: string,
+  ): string[] => remainingSessionIds(entry, sessionId, isLiveSession);
 
   return (
     new Elysia()
@@ -268,7 +295,7 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
               shared &&
               manifestEntry &&
               diskHash !== newHash &&
-              remainingSessionIds(manifestEntry, shared).length > 0 &&
+              remaining(manifestEntry, shared).length > 0 &&
               !body.force
             ) {
               set.status = 409;
@@ -301,7 +328,7 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
                   ...(shared
                     ? {
                         sessionIds: [
-                          ...(manifestEntry.sessionIds ?? []),
+                          ...remaining(manifestEntry, shared),
                           shared,
                         ],
                       }
@@ -557,7 +584,7 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
                 shared &&
                 manifestEntry &&
                 diskHash !== newHash &&
-                remainingSessionIds(manifestEntry, shared).length > 0 &&
+                remaining(manifestEntry, shared).length > 0 &&
                 !body.force
               ) {
                 const reason = sharedFolderConflictReason(item.filename);
@@ -590,7 +617,7 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
                     bytes: manifestEntry.bytes,
                     sourceId: manifestEntry.sourceId,
                     sourceScope: manifestEntry.sourceScope,
-                    sessionIds: [...(manifestEntry.sessionIds ?? []), shared],
+                    sessionIds: [...remaining(manifestEntry, shared), shared],
                     now: syncedAt,
                   });
                 }
@@ -619,7 +646,7 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
                   ? {
                       sessionIds:
                         manifestEntry?.contentHash === newHash
-                          ? [...(manifestEntry.sessionIds ?? []), shared]
+                          ? [...remaining(manifestEntry, shared), shared]
                           : [shared],
                     }
                   : {}),
@@ -663,8 +690,11 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
               // In the agent's shared folder, prune only what this session
               // asked for, and keep a file another session still uses.
               if (shared) {
-                if (!(entry.sessionIds ?? []).includes(shared)) continue;
-                const others = remainingSessionIds(entry, shared);
+                const mine = (entry.sessionIds ?? []).includes(shared);
+                if (!mine && !isOrphanedSharedEntry(entry, isLiveSession)) {
+                  continue;
+                }
+                const others = remaining(entry, shared);
                 if (others.length > 0) {
                   await manifestDb.upsertFileDurable(rootRealPath, {
                     filename: entry.filename,
@@ -973,7 +1003,7 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
           // in the agent's folder: stop tracking it for this session only.
           const shared = wdInput.sharedSessionId;
           if (shared && manifestDb && manifestEntry && !body.force) {
-            const others = remainingSessionIds(manifestEntry, shared);
+            const others = remaining(manifestEntry, shared);
             if (others.length > 0) {
               await manifestDb.upsertFileDurable(rootRealPath, {
                 filename: manifestEntry.filename,
