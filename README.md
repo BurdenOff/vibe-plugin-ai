@@ -471,6 +471,55 @@ never prompt text, code, user or machine names. Read one with
   server (squash merges, rebase merges on GitHub) have no note and show as
   unknown.
 
+### Bake-offs: one task on two or three harnesses
+
+A bake-off sends one prompt to two or three AI harnesses installed on this
+agent at the same time. Each entrant runs in its own lane, all from the same
+base commit, so the results can be compared side by side. The web app starts
+it from the New Session dialog and shows the comparison.
+
+- **Limits.** Two or three entrants, checked by the agent. A cost cap (USD,
+  per entrant, up to 500) and a time limit (minutes, per entrant, up to 240)
+  are required. One bake-off runs on an agent at a time. Every entrant needs a
+  free lane: a bake-off that would go over `VIBE_AI_MAX_LANES` is refused
+  before anything starts. If one entrant cannot start (for example its
+  harness is signed out), the sessions and lanes already made are removed
+  again.
+- **Same rules as a session.** Entrants are started through the agent's own
+  session routes, so the permission-mode checks and the remote Full Auto gate
+  apply to each of them. A bake-off never raises the mode you picked. Only
+  your own harnesses, keys and subscriptions are used; nothing is sent to a
+  cloud service by the bake-off itself.
+- **Estimate.** `POST /api/ai/bakeoffs/estimate` gives the median cost of up
+  to 20 recent sessions of the same harness and model on this agent, from
+  their logged token counts and the provider's list prices. With no such
+  sessions the answer is "no estimate" (`null`), never zero.
+- **Guards while running.** The agent checks running entrants every five
+  seconds. An entrant whose estimated cost reaches the cap is stopped and
+  marked `stopped_at_cap`; one that runs past the time limit is stopped and
+  marked `timed_out`. Harnesses that log no token counts cannot be stopped by
+  the cap, so the time limit is their guard. A failed, crashed, timed-out or
+  capped entrant is marked with its reason and never stops the others.
+- **Comparison.** Per entrant: status and reason, changed files, lines added
+  and removed, the result of the vibe's proof checks (`passed`, `failed` or
+  `not_configured`), duration, tokens and the estimated cost (`null` when
+  unknown). The full diff is `GET /api/ai/lanes/<laneId>/diff`. One run is one
+  sample, not a benchmark.
+- **Winner.** `POST /api/ai/bakeoffs/<id>/winner` keeps the winner's lane and
+  branch, stops entrants that still run and finishes the other lanes with the
+  Finish-lane rules: their branches are kept, and when uncommitted work would
+  be discarded the agent answers `BAKEOFF_CONFIRM_NEEDED` with a confirmation
+  code per lane and finishes nothing until you send the codes. Nothing is
+  merged, pushed or turned into a pull request.
+- **Cancel all.** `POST /api/ai/bakeoffs/<id>/cancel` stops every running
+  entrant; the lanes are kept.
+- **Storage and restart.** The group, its measurements and the winner are kept
+  in the agent's storage (namespace `ai:bakeoffs`). After an agent restart,
+  entrants that were running are marked `interrupted`; their lanes and
+  branches are kept and a winner can still be picked. The audit events
+  `ai.bakeoff.started`, `ai.bakeoff.winner` and `ai.bakeoff.cancelled` record
+  who did what, without the prompt.
+
 ## Requirements
 
 - VibeControls Agent >= 1.1.0

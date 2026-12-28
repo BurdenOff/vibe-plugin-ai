@@ -533,6 +533,105 @@ const AI_ENDPOINTS: EndpointDescriptor[] = [
     path: "/api/ai/instructions/delete",
     description: "Delete a VibeControls-managed instruction file",
   },
+
+  // Bake-offs (BOFF-23751)
+  {
+    method: "GET",
+    path: "/api/ai/bakeoffs/limits",
+    description:
+      "Bake-off bounds (2 or 3 entrants, cost cap, time limit) and the agent's free lanes",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/bakeoffs/estimate",
+    description:
+      "Expected cost per entrant and in total: median of recent sessions of the same harness and model on this agent (null means no estimate)",
+    body: {
+      entrants: {
+        type: "array",
+        required: true,
+        description: "[{ harness, model? }], at most 3",
+      },
+    },
+  },
+  {
+    method: "GET",
+    path: "/api/ai/bakeoffs",
+    description: "Bake-offs on this agent, newest first",
+    parameters: {
+      vibeId: { type: "string", required: false, description: "Vibe filter" },
+      limit: { type: "number", required: false, description: "Max results" },
+      offset: {
+        type: "number",
+        required: false,
+        description: "Pagination offset",
+      },
+    },
+  },
+  {
+    method: "GET",
+    path: "/api/ai/bakeoffs/:id",
+    description:
+      "One bake-off: per entrant status, reason, changed files, lines, proof checks, duration, tokens and estimated cost",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/bakeoffs",
+    description:
+      "Start a bake-off: one lane and session per entrant from the same base commit, the same prompt to each",
+    body: {
+      prompt: { type: "string", required: true, description: "The task" },
+      repoPath: {
+        type: "string",
+        required: true,
+        description: "Repository folder on the agent",
+      },
+      baseRef: {
+        type: "string",
+        required: false,
+        description: "Base branch (default: current branch)",
+      },
+      costCapUsd: {
+        type: "number",
+        required: true,
+        description: "Cost cap per entrant in USD",
+      },
+      timeLimitMinutes: {
+        type: "number",
+        required: true,
+        description: "Time limit per entrant in minutes",
+      },
+      entrants: {
+        type: "array",
+        required: true,
+        description: "2 or 3 of { harness, model?, mode?, permissionMode? }",
+      },
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/ai/bakeoffs/:id/cancel",
+    description: "Cancel all: stop every running entrant (lanes are kept)",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/bakeoffs/:id/entrants/:entrantId/stop",
+    description: "Stop one entrant; the others keep running",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/bakeoffs/:id/winner",
+    description:
+      "Keep the winner's lane and branch and finish the other lanes (branches kept). Answers BAKEOFF_CONFIRM_NEEDED with confirmation codes when uncommitted work would be discarded",
+    body: {
+      entrantId: { type: "string", required: true, description: "Winner" },
+      confirm: {
+        type: "object",
+        required: false,
+        description: "Lane id to confirmation code",
+      },
+    },
+  },
 ];
 
 export function createApiDescriptorRoutes() {
