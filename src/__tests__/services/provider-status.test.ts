@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   ProviderStatusTracker,
+  STATUS_CHECK_TIMEOUT,
   chooseDefaultProvider,
   type ProviderReadiness,
 } from "../../services/provider-status.js";
@@ -83,7 +84,7 @@ describe("ProviderStatusTracker", () => {
     expect(tracker.get("boom")?.nextStep).toContain("vibe ai install boom");
   });
 
-  it("times out a slow provider without holding the others", async () => {
+  it("times out a slow provider without holding the others, and does not call it missing", async () => {
     const tracker = new ProviderStatusTracker({ timeoutMs: 20 });
     await tracker.refresh([
       {
@@ -94,9 +95,147 @@ describe("ProviderStatusTracker", () => {
       },
       { name: "fast", provider: { healthCheck: async () => ({ ok: true }) } },
     ]);
-    expect(tracker.get("slow")?.ready).toBe(false);
-    expect(tracker.get("slow")?.message).toContain("did not answer");
+    // Unknown, not "not installed" (BOFF-36504).
+    expect(tracker.get("slow")).toBeUndefined();
     expect(tracker.get("fast")?.ready).toBe(true);
+  });
+
+  it("stores an answer that arrives after the timeout (BOFF-36504)", async () => {
+    const tracker = new ProviderStatusTracker({ timeoutMs: 20 });
+    let answer: (v: { ok: boolean; message?: string }) => void = () => {};
+    const entry = {
+      name: "cursor",
+      provider: {
+        healthCheck: () =>
+          new Promise<{ ok: boolean; message?: string }>((r) => {
+            answer = r;
+          }),
+      },
+    };
+    await tracker.refresh([entry]);
+    expect(tracker.get("cursor")).toBeUndefined();
+    answer({ ok: true, message: "Cursor CLI 2026.12" });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(tracker.get("cursor")).toMatchObject({
+      installed: true,
+      ready: true,
+      message: "Cursor CLI 2026.12",
+    });
+    expect(tracker.get("cursor")?.stale).toBeUndefined();
+  });
+
+  it("keeps the last known state when a later check is slow, and asks again (BOFF-36504)", async () => {
+    let now = 1_000;
+    let calls = 0;
+    let slow = false;
+    const tracker = new ProviderStatusTracker({
+      ttlMs: 100,
+      timeoutMs: 20,
+      now: () => now,
+    });
+    const entry = {
+      name: "gemini",
+      provider: {
+        getReadiness: () => {
+          calls += 1;
+          return slow
+            ? new Promise<never>(() => {})
+            : Promise.resolve({
+                installed: true,
+                ready: true,
+                version: "0.74.1",
+              });
+        },
+      },
+    };
+    await tracker.refresh([entry]);
+    expect(tracker.get("gemini")).toMatchObject({
+      ready: true,
+      installed: true,
+    });
+    slow = true;
+    now += 150;
+    await tracker.refresh([entry]);
+    expect(tracker.get("gemini")).toMatchObject({
+      installed: true,
+      ready: true,
+      version: "0.74.1",
+      stale: true,
+    });
+    // A stale state is asked again on the next refresh, within the TTL. The
+    // hung check is shared until it is given up (3 x timeout).
+    expect(calls).toBe(2);
+    await tracker.refresh([entry]);
+    expect(calls).toBe(2);
+    now += 100;
+    slow = false;
+    await tracker.refresh([entry]);
+    expect(calls).toBe(3);
+    expect(tracker.get("gemini")?.stale).toBeUndefined();
+  });
+
+  it("does not let a given-up check overwrite a newer answer (BOFF-36504)", async () => {
+    let now = 1_000;
+    const answers: Array<(v: { ok: boolean; message?: string }) => void> = [];
+    const tracker = new ProviderStatusTracker({
+      ttlMs: 0,
+      timeoutMs: 20,
+      abandonAfterMs: 50,
+      now: () => now,
+    });
+    const entry = {
+      name: "cursor",
+      provider: {
+        healthCheck: () =>
+          new Promise<{ ok: boolean; message?: string }>((r) => {
+            answers.push(r);
+          }),
+      },
+    };
+    // First check hangs and is given up; a second one starts later.
+    await tracker.refresh([entry]);
+    now += 100;
+    await tracker.refresh([entry]);
+    expect(answers.length).toBe(2);
+    // The newer check answers first, then the old one answers late.
+    answers[1]?.({ ok: true, message: "Cursor CLI 2026.12" });
+    await new Promise((r) => setTimeout(r, 0));
+    answers[0]?.({ ok: false, message: "Cursor CLI not available" });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(tracker.get("cursor")).toMatchObject({
+      installed: true,
+      ready: true,
+      message: "Cursor CLI 2026.12",
+    });
+  });
+
+  it("treats a provider's own STATUS_CHECK_TIMEOUT like a timeout, not like a missing tool", async () => {
+    let first = true;
+    const tracker = new ProviderStatusTracker({ ttlMs: 0 });
+    const entry = {
+      name: "cursor",
+      provider: {
+        healthCheck: async () => {
+          if (first) {
+            first = false;
+            return { ok: true, message: "Cursor CLI 2026.12" };
+          }
+          throw Object.assign(new Error("did not answer --version in time"), {
+            code: STATUS_CHECK_TIMEOUT,
+          });
+        },
+      },
+    };
+    await tracker.refresh([entry]);
+    await tracker.refresh([entry]);
+    expect(tracker.get("cursor")).toMatchObject({
+      installed: true,
+      ready: true,
+      stale: true,
+    });
+    const fresh = new ProviderStatusTracker();
+    await fresh.refresh([{ ...entry }]);
+    expect(fresh.get("cursor")).toBeUndefined();
   });
 
   it("caches answers for the TTL, re-asks after it or when forced", async () => {
