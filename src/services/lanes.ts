@@ -115,7 +115,11 @@ export type LaneErrorCode =
   | "LANE_BUSY"
   | "LANE_HAS_UNSAVED_WORK"
   | "LANE_NO_SETUP"
-  | "LANE_GIT_FAILED";
+  | "LANE_GIT_FAILED"
+  | "LANE_REMOTE_MISMATCH"
+  | "LANE_PATCH_CONFLICT"
+  | "LANE_PATCH_TRUNCATED"
+  | "LANE_PATCH_INVALID";
 
 const STATUS_BY_CODE: Record<LaneErrorCode, number> = {
   LANES_NOT_GIT: 409,
@@ -130,6 +134,10 @@ const STATUS_BY_CODE: Record<LaneErrorCode, number> = {
   LANE_HAS_UNSAVED_WORK: 409,
   LANE_NO_SETUP: 404,
   LANE_GIT_FAILED: 500,
+  LANE_REMOTE_MISMATCH: 409,
+  LANE_PATCH_CONFLICT: 409,
+  LANE_PATCH_TRUNCATED: 422,
+  LANE_PATCH_INVALID: 400,
 };
 
 /** A refusal the routes return as `{ error, code, nextStep, ...details }`. */

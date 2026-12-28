@@ -25,6 +25,7 @@ import { getDataDir } from "./db/data-dir.js";
 import { LaneService } from "./services/lanes.js";
 import { SessionGitTracker } from "./services/session-git.js";
 import { createLaneRoutes } from "./routes/lanes.js";
+import { CloudApplyService } from "./services/cloud-apply.js";
 import { createPromptRoutes } from "./routes/prompts.js";
 import { createContextRoutes } from "./routes/contexts.js";
 import { createSessionRoutes } from "./routes/sessions.js";
@@ -996,6 +997,10 @@ export const createPlugin: VibePluginFactory = (
         createLaneRoutes({
           laneDb: lanesDb,
           lanes,
+          cloudApply: new CloudApplyService({
+            lanes,
+            audit: () => deps?.hostServices?.audit,
+          }),
           sessionDb: getSessionDb(),
           hostServices: deps?.hostServices,
         }),

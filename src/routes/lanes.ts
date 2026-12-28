@@ -21,6 +21,10 @@
  *   POST /lanes/prune                Close lanes whose folder is gone, finish
  *                                    idle lanes that hold no work, drop old
  *                                    finished records (`dryRun` to preview).
+ *   POST /lanes/cloud-apply          Apply a cloud coding job's patch to a
+ *                                    new lane at its base commit (BOFF-23753;
+ *                                    see services/cloud-apply.ts). Never
+ *                                    commits or pushes.
  *
  * Sessions start in a lane through POST /sessions with a `lane` field (see
  * routes/sessions.ts).
@@ -29,6 +33,7 @@
 import { Elysia, t } from "elysia";
 import type { LaneDatabase } from "../db/lanes.js";
 import type { SessionDatabase } from "../db/sessions.js";
+import type { CloudApplyService } from "../services/cloud-apply.js";
 import { LaneError, type LaneService } from "../services/lanes.js";
 import {
   laneSetupCommandsAllowed,
@@ -41,6 +46,8 @@ export interface LaneRouteDeps {
   sessionDb: SessionDatabase;
   /** Decides whether setup commands may run for the caller. */
   hostServices?: RemoteGateHostServices | null;
+  /** Applies cloud job patches; the route answers 404 without it. */
+  cloudApply?: CloudApplyService | null;
 }
 
 /** Sends a LaneError as its JSON body; anything else is rethrown. */
@@ -56,7 +63,7 @@ export function laneErrorResponse(
 }
 
 export function createLaneRoutes(deps: LaneRouteDeps) {
-  const { laneDb, lanes, sessionDb, hostServices } = deps;
+  const { laneDb, lanes, sessionDb, hostServices, cloudApply } = deps;
 
   const limits = () => ({
     max: lanes.maxLanes,
@@ -176,6 +183,50 @@ export function createLaneRoutes(deps: LaneRouteDeps) {
             confirm: t.Optional(t.String()),
           }),
         ),
+      },
+    )
+    .post(
+      "/lanes/cloud-apply",
+      async ({ body, set }) => {
+        if (!cloudApply) {
+          set.status = 404;
+          return {
+            error: "Cloud patches cannot be applied on this agent.",
+            code: "LANE_CLOUD_APPLY_UNAVAILABLE",
+            nextStep:
+              "Update the AI plugin, or apply the patch with `git apply`.",
+          };
+        }
+        try {
+          const result = await cloudApply.apply({
+            jobId: body.jobId,
+            repoPath: body.repoPath,
+            repoUrl: body.repoUrl,
+            baseCommit: body.baseCommit,
+            diff: body.diff,
+            diffTruncated: body.diffTruncated === true,
+            changedFiles: body.changedFiles ?? [],
+            vibeId: body.vibeId ?? null,
+            createdByUserId: body.createdByUserId ?? null,
+          });
+          set.status = 201;
+          return result;
+        } catch (err) {
+          return laneErrorResponse(err, set);
+        }
+      },
+      {
+        body: t.Object({
+          jobId: t.String({ minLength: 1, maxLength: 64 }),
+          repoPath: t.String({ minLength: 1, maxLength: 4096 }),
+          repoUrl: t.String({ minLength: 1, maxLength: 512 }),
+          baseCommit: t.String({ minLength: 40, maxLength: 64 }),
+          diff: t.String({ minLength: 1 }),
+          diffTruncated: t.Optional(t.Boolean()),
+          changedFiles: t.Optional(t.Array(t.String(), { maxItems: 5000 })),
+          vibeId: t.Optional(t.Union([t.String(), t.Null()])),
+          createdByUserId: t.Optional(t.Union([t.String(), t.Null()])),
+        }),
       },
     )
     .post("/lanes/recover", () => lanes.recover())
