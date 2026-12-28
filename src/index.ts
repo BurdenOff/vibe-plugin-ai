@@ -31,6 +31,7 @@ import {
 } from "./services/lane-tracking.js";
 import { SessionGitTracker } from "./services/session-git.js";
 import { createLaneRoutes } from "./routes/lanes.js";
+import { CloudApplyService } from "./services/cloud-apply.js";
 import { createPromptRoutes } from "./routes/prompts.js";
 import { createContextRoutes } from "./routes/contexts.js";
 import { createSessionRoutes } from "./routes/sessions.js";
@@ -1118,6 +1119,10 @@ export const createPlugin: VibePluginFactory = (
           lanes,
           overlaps: () => localOverlaps,
           tracker: () => laneTracker,
+          cloudApply: new CloudApplyService({
+            lanes,
+            audit: () => deps?.hostServices?.audit,
+          }),
           sessionDb: getSessionDb(),
           hostServices: deps?.hostServices,
         }),

@@ -310,6 +310,19 @@ finds under the lanes folder without a record, so nothing is lost track of.
   files, as one unified diff with per-file counts (cut at `maxBytes`,
   default 1 MiB). The web app shows it as the live diff preview of each lane
   on the vibe's Git tab.
+- `POST /api/ai/lanes/cloud-apply` brings the patch of a cloud coding job
+  back to this machine. The platform calls it for "Apply to a lane" with the
+  patch it stored for the job; it is not meant to be called by hand. The
+  folder must be a checkout of the repository the job ran on (one of its
+  configured remotes points at the same host and path). The job's base commit
+  is fetched from that remote when it is missing, a new lane is created at it
+  (setup commands do not run), and the patch is checked with
+  `git apply --check` and then applied, uncommitted. Nothing is committed or
+  pushed. A truncated patch, an unknown base, a conflicting patch (the files
+  are named), a foreign checkout, the lane limit and the disk floor are
+  refused with the reason, and a lane made for a patch that does not apply is
+  removed again. Both outcomes are audited as `ai.lane.cloud_applied` and
+  `ai.lane.cloud_refused`.
 
 #### Lane setup: `.vibe-worktree-setup`
 
