@@ -509,7 +509,11 @@ it from the New Session dialog and shows the comparison.
   branch, stops entrants that still run and finishes the other lanes with the
   Finish-lane rules: their branches are kept, and when uncommitted work would
   be discarded the agent answers `BAKEOFF_CONFIRM_NEEDED` with a confirmation
-  code per lane and finishes nothing until you send the codes. Nothing is
+  code per lane and finishes nothing until you send the codes. The other
+  lanes go through the Finish-lane route itself, so on an agent with proof
+  checks (BOFF-23754) each one is recorded with a "finished without checks"
+  proof pack. A winner whose lane was already finished elsewhere (for example
+  by idle clean-up) is refused with `BAKEOFF_WINNER_NOT_READY`. Nothing is
   merged, pushed or turned into a pull request.
 - **Cancel all.** `POST /api/ai/bakeoffs/<id>/cancel` stops every running
   entrant; the lanes are kept.

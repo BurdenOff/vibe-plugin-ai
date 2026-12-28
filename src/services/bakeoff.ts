@@ -1245,6 +1245,83 @@ export class BakeoffService {
   }
 
   /**
+   * Finish a losing lane the way Finish lane does. Through the plugin's own
+   * route when it is reachable, so every rule of that route applies
+   * (unsaved-work confirmation and, on agents with proof checks, the
+   * BOFF-23754 gate, which records a "finish without checks" pack because
+   * the user chose another entrant). Directly through the lane service
+   * otherwise.
+   */
+  private async finishLosingLane(
+    laneId: string,
+    confirmByLane?: Record<string, string>,
+  ): Promise<
+    | "finished"
+    | "gone"
+    | {
+        code: string;
+        message: string;
+        nextStep: string;
+        status: number;
+        details: Record<string, unknown>;
+      }
+  > {
+    const confirm = confirmByLane?.[laneId];
+    const call = this.internal;
+    if (call) {
+      const res = await call(
+        "POST",
+        `/lanes/${encodeURIComponent(laneId)}/finish`,
+        { ...(confirm ? { confirm } : {}), skipChecks: true },
+      );
+      if (res.status >= 200 && res.status < 300) return "finished";
+      const code = typeof res.json["code"] === "string" ? res.json["code"] : "";
+      if (code === "LANE_NOT_FOUND") return "gone";
+      const details = Object.fromEntries(
+        Object.entries(res.json).filter(
+          ([k]) => k !== "error" && k !== "code" && k !== "nextStep",
+        ),
+      );
+      const message =
+        typeof res.json["error"] === "string" && res.json["error"]
+          ? res.json["error"]
+          : `the agent answered ${res.status}`;
+      return {
+        code,
+        message,
+        nextStep:
+          typeof res.json["nextStep"] === "string"
+            ? res.json["nextStep"]
+            : "Open the lane and finish it there.",
+        status: res.status >= 400 ? res.status : 502,
+        details,
+      };
+    }
+    const lane = this.laneDb.getById(laneId);
+    try {
+      await this.lanes.finish(laneId, {
+        confirm,
+        sessionBusy:
+          lane?.sessionId != null &&
+          this.sessionDb.getById(lane.sessionId)?.status === "processing",
+      });
+      return "finished";
+    } catch (err) {
+      if (err instanceof LaneError) {
+        if (err.code === "LANE_NOT_FOUND") return "gone";
+        return {
+          code: err.code,
+          message: err.message,
+          nextStep: err.nextStep,
+          status: err.status,
+          details: err.details,
+        };
+      }
+      throw err;
+    }
+  }
+
+  /**
    * Keep the winner's lane and branch, stop entrants still running and
    * finish the other lanes with the Finish-lane rules. When finishing would
    * discard work, nothing is finished and the answer lists the lanes with
@@ -1275,6 +1352,19 @@ export class BakeoffService {
           "This entrant is not part of the bake-off.",
           "Refresh the comparison.",
         );
+      }
+      if (entrantEnded(winner) && winner.laneId && !winner.laneFinished) {
+        // Trust the lane itself, not the stored flag: idle clean-up or a
+        // Finish lane outside the bake-off may have removed it meanwhile.
+        const lane = this.laneDb.getById(winner.laneId);
+        const gone =
+          !lane ||
+          lane.status === "finished" ||
+          !(await this.lanes.liveStatus(lane)).exists;
+        if (gone) {
+          winner.laneFinished = true;
+          await this.db.save(record);
+        }
       }
       if (!entrantEnded(winner) || !winner.laneId || winner.laneFinished) {
         throw new BakeoffError(
@@ -1336,37 +1426,24 @@ export class BakeoffService {
       for (const o of others) {
         if (!o.laneId) continue;
         await this.measure(o);
-        const lane = this.laneDb.getById(o.laneId);
-        try {
-          await this.lanes.finish(o.laneId, {
-            confirm: input.confirm?.[o.laneId],
-            sessionBusy:
-              lane?.sessionId != null &&
-              this.sessionDb.getById(lane.sessionId)?.status === "processing",
-          });
+        const outcome = await this.finishLosingLane(o.laneId, input.confirm);
+        if (outcome === "finished" || outcome === "gone") {
           o.laneFinished = true;
-          finished.push(o.laneId);
-        } catch (err) {
-          if (err instanceof LaneError && err.code === "LANE_NOT_FOUND") {
-            o.laneFinished = true;
-            continue;
-          }
-          await this.db.save(record);
-          if (err instanceof LaneError) {
-            throw new BakeoffError(
-              err.code === "LANE_HAS_UNSAVED_WORK"
-                ? "BAKEOFF_CONFIRM_NEEDED"
-                : "BAKEOFF_START_FAILED",
-              `${o.harness}'s lane could not be finished: ${err.message}`,
-              err.nextStep,
-              {
-                lanes: [{ entrantId: o.id, laneId: o.laneId, ...err.details }],
-              },
-              err.status,
-            );
-          }
-          throw err;
+          if (outcome === "finished") finished.push(o.laneId);
+          continue;
         }
+        await this.db.save(record);
+        throw new BakeoffError(
+          outcome.code === "LANE_HAS_UNSAVED_WORK"
+            ? "BAKEOFF_CONFIRM_NEEDED"
+            : "BAKEOFF_START_FAILED",
+          `${o.harness}'s lane could not be finished: ${outcome.message}`,
+          outcome.nextStep,
+          {
+            lanes: [{ entrantId: o.id, laneId: o.laneId, ...outcome.details }],
+          },
+          outcome.status,
+        );
       }
       record.status = "decided";
       record.winnerEntrantId = winner.id;
