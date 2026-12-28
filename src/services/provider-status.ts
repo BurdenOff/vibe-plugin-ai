@@ -24,6 +24,11 @@ export interface ProviderReadinessReport {
 
 export interface ProviderReadiness extends ProviderReadinessReport {
   checkedAt: string;
+  /**
+   * True when the newest check ran out of time and this is the last state a
+   * provider really reported (BOFF-36504). The next refresh asks again.
+   */
+  stale?: boolean;
 }
 
 export interface ReadinessSource {
@@ -39,8 +44,17 @@ export interface ProviderStatusEntry {
 export interface ProviderStatusTrackerOptions {
   /** How long an answer is reused before the provider is asked again. */
   ttlMs?: number;
-  /** Longest wait for one provider before it is reported as not ready. */
+  /**
+   * Longest wait for one provider. A provider that does not answer in time
+   * keeps its last known state (or stays unknown); it is never reported as
+   * "not installed" for being slow (BOFF-36504).
+   */
   timeoutMs?: number;
+  /**
+   * After this long a check that still has not answered is given up and the
+   * next refresh starts a new one. Default: three times `timeoutMs`.
+   */
+  abandonAfterMs?: number;
   now?: () => number;
 }
 
@@ -66,96 +80,128 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function withTimeout<T>(
+/**
+ * The code of an error a provider raises when its own status check ran out
+ * of time (for example `cursor-agent --version` on a busy machine). It is
+ * handled like the tracker's own timeout: the provider is slow, not missing.
+ */
+export const STATUS_CHECK_TIMEOUT = "STATUS_CHECK_TIMEOUT";
+
+function isStatusTimeout(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    (err as { code?: unknown }).code === STATUS_CHECK_TIMEOUT
+  );
+}
+
+type CheckOutcome =
+  { kind: "report"; report: ProviderReadinessReport } | { kind: "timeout" };
+
+const TIMED_OUT = Symbol("timed out");
+
+/** The promise's value, or TIMED_OUT when it takes longer than `timeoutMs`. */
+function within<T>(
   promise: Promise<T>,
   timeoutMs: number,
-  label: string,
-): Promise<T> {
+): Promise<T | typeof TIMED_OUT> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(
-      () =>
-        reject(
-          new Error(
-            `${label} did not answer its status check within ${Math.round(timeoutMs / 1000)}s`,
-          ),
-        ),
-      timeoutMs,
-    );
+  const timeout = new Promise<typeof TIMED_OUT>((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
   });
   return Promise.race([promise, timeout]).finally(() => {
     if (timer) clearTimeout(timer);
   });
 }
 
-async function checkOne(
-  entry: ProviderStatusEntry,
-  timeoutMs: number,
-): Promise<ProviderReadinessReport> {
+/** Ask one provider for its state, without a time limit. */
+async function checkOne(entry: ProviderStatusEntry): Promise<CheckOutcome> {
   const { provider, name } = entry;
   if (!provider) {
     return {
-      installed: false,
-      ready: false,
-      message: `Provider '${name}' is registered but did not load.`,
-      nextStep: "Restart the agent with `vibe restart`, then check again.",
+      kind: "report",
+      report: {
+        installed: false,
+        ready: false,
+        message: `Provider '${name}' is registered but did not load.`,
+        nextStep: "Restart the agent with `vibe restart`, then check again.",
+      },
     };
   }
   try {
     if (typeof provider.getReadiness === "function") {
-      const report = await withTimeout(
-        provider.getReadiness(),
-        timeoutMs,
-        name,
-      );
+      const report = await provider.getReadiness();
       return {
-        installed: Boolean(report.installed),
-        ready: Boolean(report.ready),
-        ...(report.version ? { version: report.version } : {}),
-        ...(report.message ? { message: report.message } : {}),
-        ...(report.nextStep ? { nextStep: report.nextStep } : {}),
+        kind: "report",
+        report: {
+          installed: Boolean(report.installed),
+          ready: Boolean(report.ready),
+          ...(report.version ? { version: report.version } : {}),
+          ...(report.message ? { message: report.message } : {}),
+          ...(report.nextStep ? { nextStep: report.nextStep } : {}),
+        },
       };
     }
     if (typeof provider.healthCheck === "function") {
-      const health = await withTimeout(provider.healthCheck(), timeoutMs, name);
+      const health = await provider.healthCheck();
       return {
-        installed: health.ok,
-        ready: health.ok,
-        ...(health.message ? { message: health.message } : {}),
+        kind: "report",
+        report: {
+          installed: health.ok,
+          ready: health.ok,
+          ...(health.message ? { message: health.message } : {}),
+        },
       };
     }
     return {
-      installed: true,
-      ready: true,
-      message: "This provider does not report its status.",
+      kind: "report",
+      report: {
+        installed: true,
+        ready: true,
+        message: "This provider does not report its status.",
+      },
     };
   } catch (err) {
+    if (isStatusTimeout(err)) return { kind: "timeout" };
     return {
-      installed: false,
-      ready: false,
-      message: errorText(err),
-      nextStep: `Open Plugins > ${name} > Prerequisites, or run \`vibe ai install ${name}\`.`,
+      kind: "report",
+      report: {
+        installed: false,
+        ready: false,
+        message: errorText(err),
+        nextStep: `Open Plugins > ${name} > Prerequisites, or run \`vibe ai install ${name}\`.`,
+      },
     };
   }
+}
+
+interface RunningCheck {
+  startedAt: number;
+  done: Promise<void>;
 }
 
 export class ProviderStatusTracker {
   private readonly ttlMs: number;
   private readonly timeoutMs: number;
+  private readonly abandonAfterMs: number;
   private readonly now: () => number;
   private readonly cache = new Map<
     string,
     { at: number; value: ProviderReadiness }
   >();
-  private readonly inFlight = new Map<string, Promise<ProviderReadiness>>();
+  private readonly running = new Map<string, RunningCheck>();
 
   constructor(options: ProviderStatusTrackerOptions = {}) {
     this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.abandonAfterMs = options.abandonAfterMs ?? this.timeoutMs * 3;
     this.now = options.now ?? Date.now;
   }
 
-  /** The last known state of a provider, or undefined if never checked. */
+  /**
+   * The last known state of a provider, or undefined while it was never
+   * answered (never checked, or every check so far ran out of time).
+   */
   get(name: string): ProviderReadiness | undefined {
     return this.cache.get(name)?.value;
   }
@@ -167,9 +213,14 @@ export class ProviderStatusTracker {
   }
 
   /**
-   * Ask every provider whose cached answer is missing or older than the TTL.
-   * Providers are checked side by side; one slow provider cannot hold the
-   * others up for longer than the timeout.
+   * Ask every provider whose cached answer is missing, stale or older than
+   * the TTL. Providers are checked side by side; one slow provider cannot
+   * hold the others up for longer than the timeout.
+   *
+   * A provider that does not answer in time is not reported as "not
+   * installed" (BOFF-36504): it keeps its last known state, marked `stale`,
+   * or stays unknown when it never answered. Its check keeps running, and an
+   * answer that arrives later is stored; the next refresh asks again.
    */
   async refresh(
     entries: ProviderStatusEntry[],
@@ -177,29 +228,62 @@ export class ProviderStatusTracker {
   ): Promise<void> {
     const now = this.now();
     await Promise.all(
-      entries.map((entry) => {
+      entries.map(async (entry) => {
         const cached = this.cache.get(entry.name);
-        if (!options.force && cached && now - cached.at < this.ttlMs) {
-          return Promise.resolve(cached.value);
+        if (
+          !options.force &&
+          cached &&
+          !cached.value.stale &&
+          now - cached.at < this.ttlMs
+        ) {
+          return;
         }
-        const running = this.inFlight.get(entry.name);
-        if (running) return running;
-        const task = checkOne(entry, this.timeoutMs)
-          .then((report) => {
-            const value: ProviderReadiness = {
-              ...report,
-              checkedAt: new Date(this.now()).toISOString(),
-            };
-            this.cache.set(entry.name, { at: this.now(), value });
-            return value;
-          })
-          .finally(() => {
-            this.inFlight.delete(entry.name);
-          });
-        this.inFlight.set(entry.name, task);
-        return task;
+        const check = this.runningCheck(entry, now);
+        if ((await within(check.done, this.timeoutMs)) === TIMED_OUT) {
+          this.markStale(entry.name);
+        }
       }),
     );
+  }
+
+  /** The check that runs for a provider, started when none is running. */
+  private runningCheck(entry: ProviderStatusEntry, now: number): RunningCheck {
+    const current = this.running.get(entry.name);
+    if (current && now - current.startedAt < this.abandonAfterMs) {
+      return current;
+    }
+    const check: RunningCheck = {
+      startedAt: now,
+      done: checkOne(entry).then((outcome) => {
+        if (this.running.get(entry.name) === check) {
+          this.running.delete(entry.name);
+        }
+        if (outcome.kind === "report") {
+          this.cache.set(entry.name, {
+            at: this.now(),
+            value: {
+              ...outcome.report,
+              checkedAt: new Date(this.now()).toISOString(),
+            },
+          });
+        } else {
+          this.markStale(entry.name);
+        }
+      }),
+    };
+    this.running.set(entry.name, check);
+    return check;
+  }
+
+  /** Keep the last known state, marked as not confirmed by the newest check. */
+  private markStale(name: string): void {
+    const cached = this.cache.get(name);
+    if (cached) {
+      this.cache.set(name, {
+        at: cached.at,
+        value: { ...cached.value, stale: true },
+      });
+    }
   }
 }
 
