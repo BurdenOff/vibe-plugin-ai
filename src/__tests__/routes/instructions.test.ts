@@ -29,6 +29,7 @@ import { InstructionManifestDatabase } from "../../db/instruction-manifest.js";
 import {
   MAX_INSTRUCTION_FILE_BYTES,
   MAX_SYNC_FILES,
+  NO_WORKING_DIRECTORY_ERROR,
   createInstructionRoutes,
 } from "../../routes/instructions.js";
 
@@ -444,5 +445,350 @@ describe("BOFF-25847: /instructions & /instructions/sync safety", () => {
       }),
     );
     expect(syncTooMany.status).toBe(413);
+  });
+
+  it("delivers the files of a session without a working folder to the folder its AI tool runs in", async () => {
+    const agentHome = mkdtempSync(join(tmpdir(), "vibe-instr-home-"));
+    try {
+      const homeApp = createInstructionRoutes({
+        sessionDb,
+        manifestDb,
+        defaultWorkingDirectory: () => agentHome,
+      });
+      // The web app's New Session defaults: no workingDirectory.
+      const session = await sessionDb.create({
+        name: "defaults",
+        agentType: "claude",
+        providerPlugin: "claude",
+        config: {},
+      });
+      const sync = (files: Array<{ filename: string; content: string }>) =>
+        homeApp.handle(
+          new Request("http://localhost/instructions/sync", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ sessionId: session.id, files, prune: true }),
+          }),
+        );
+
+      const first = await sync([{ filename: "AGENTS.md", content: "# Rules" }]);
+      expect(first.status).toBe(200);
+      const body = (await first.json()) as {
+        workingDirectory: string;
+        written: string[];
+      };
+      expect(body.written).toEqual(["AGENTS.md"]);
+      expect(readFileSync(join(agentHome, "AGENTS.md"), "utf8")).toBe(
+        "# Rules",
+      );
+
+      // Unlinking the file removes the copy VibeControls wrote.
+      const pruned = await sync([]);
+      expect(pruned.status).toBe(200);
+      expect(existsSync(join(agentHome, "AGENTS.md"))).toBe(false);
+    } finally {
+      rmSync(agentHome, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the rules of one session without a working folder when another one syncs", async () => {
+    const agentHome = mkdtempSync(join(tmpdir(), "vibe-instr-shared-"));
+    try {
+      const homeApp = createInstructionRoutes({
+        sessionDb,
+        manifestDb,
+        defaultWorkingDirectory: () => agentHome,
+      });
+      const a = await sessionDb.create({
+        name: "a",
+        agentType: "claude",
+        providerPlugin: "claude",
+        config: {},
+      });
+      const b = await sessionDb.create({
+        name: "b",
+        agentType: "claude",
+        providerPlugin: "claude",
+        config: {},
+      });
+      const post = (path: string, payload: Record<string, unknown>) =>
+        homeApp.handle(
+          new Request(`http://localhost${path}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          }),
+        );
+      const agents = join(agentHome, "AGENTS.md");
+
+      expect(
+        (
+          await post("/instructions/sync", {
+            sessionId: a.id,
+            files: [{ filename: "AGENTS.md", content: "# A" }],
+          })
+        ).status,
+      ).toBe(200);
+
+      // B asks for other text: refused, A's file stays.
+      const clash = await post("/instructions/sync", {
+        sessionId: b.id,
+        files: [{ filename: "AGENTS.md", content: "# B" }],
+      });
+      const clashBody = (await clash.json()) as {
+        conflicts: Array<{ code: string; reason: string }>;
+      };
+      expect(clashBody.conflicts[0]?.code).toBe("SHARED_FOLDER_CONFLICT");
+      expect(clashBody.conflicts[0]?.reason).toContain(
+        "Give this session its own working folder",
+      );
+      expect(readFileSync(agents, "utf8")).toBe("# A");
+
+      // Single write is refused the same way.
+      const single = await post("/instructions", {
+        sessionId: b.id,
+        filename: "AGENTS.md",
+        content: "# B",
+      });
+      expect(single.status).toBe(409);
+      expect(((await single.json()) as { code: string }).code).toBe(
+        "SHARED_FOLDER_CONFLICT",
+      );
+
+      // B asks for the same text: both sessions now use the file.
+      const same = await post("/instructions/sync", {
+        sessionId: b.id,
+        files: [{ filename: "AGENTS.md", content: "# A" }],
+      });
+      expect(
+        ((await same.json()) as { unchanged: string[] }).unchanged,
+      ).toEqual(["AGENTS.md"]);
+      const realHome = (await homeApp
+        .handle(
+          new Request(
+            `http://localhost/instructions?sessionId=${encodeURIComponent(a.id)}`,
+          ),
+        )
+        .then((r) => r.json())) as { workingDirectory?: string };
+      const dir = realHome.workingDirectory ?? agentHome;
+      expect(manifestDb.getFile(dir, "AGENTS.md")?.sessionIds).toEqual(
+        [a.id, b.id].sort(),
+      );
+
+      // B no longer wants it: the file stays for A.
+      expect(
+        (await post("/instructions/sync", { sessionId: b.id, files: [] }))
+          .status,
+      ).toBe(200);
+      expect(readFileSync(agents, "utf8")).toBe("# A");
+      expect(manifestDb.getFile(dir, "AGENTS.md")?.sessionIds).toEqual([a.id]);
+
+      // B cannot delete the file A still uses; A can.
+      const keep = await post("/instructions/delete", {
+        sessionId: b.id,
+        filename: "AGENTS.md",
+      });
+      expect(((await keep.json()) as { removed: boolean }).removed).toBe(false);
+      expect(readFileSync(agents, "utf8")).toBe("# A");
+      const gone = await post("/instructions/delete", {
+        sessionId: a.id,
+        filename: "AGENTS.md",
+      });
+      expect(gone.status).toBe(200);
+      expect(existsSync(agents)).toBe(false);
+    } finally {
+      rmSync(agentHome, { recursive: true, force: true });
+    }
+  });
+
+  it("removes a shared file only for the session that deletes it while another still uses it", async () => {
+    const agentHome = mkdtempSync(join(tmpdir(), "vibe-instr-shared-del-"));
+    try {
+      const homeApp = createInstructionRoutes({
+        sessionDb,
+        manifestDb,
+        defaultWorkingDirectory: () => agentHome,
+      });
+      const ids: string[] = [];
+      for (const name of ["a", "b"]) {
+        const s = await sessionDb.create({
+          name,
+          agentType: "claude",
+          providerPlugin: "claude",
+          config: {},
+        });
+        ids.push(s.id);
+        const res = await homeApp.handle(
+          new Request("http://localhost/instructions/sync", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              sessionId: s.id,
+              files: [{ filename: "AGENTS.md", content: "# Shared" }],
+            }),
+          }),
+        );
+        expect(res.status).toBe(200);
+      }
+      const del = await homeApp.handle(
+        new Request("http://localhost/instructions/delete", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ sessionId: ids[0], filename: "AGENTS.md" }),
+        }),
+      );
+      const body = (await del.json()) as {
+        removed: boolean;
+        keptForOtherSessions?: number;
+      };
+      expect(body.removed).toBe(false);
+      expect(body.keptForOtherSessions).toBe(1);
+      expect(readFileSync(join(agentHome, "AGENTS.md"), "utf8")).toBe(
+        "# Shared",
+      );
+    } finally {
+      rmSync(agentHome, { recursive: true, force: true });
+    }
+  });
+
+  it("forgets a purged session in the shared folder: no conflict for the next session, and prune removes its files", async () => {
+    const agentHome = mkdtempSync(join(tmpdir(), "vibe-instr-shared-purge-"));
+    try {
+      const homeApp = createInstructionRoutes({
+        sessionDb,
+        manifestDb,
+        defaultWorkingDirectory: () => agentHome,
+      });
+      const post = (path: string, payload: Record<string, unknown>) =>
+        homeApp.handle(
+          new Request(`http://localhost${path}`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          }),
+        );
+      const newSession = (name: string) =>
+        sessionDb.create({
+          name,
+          agentType: "claude",
+          providerPlugin: "claude",
+          config: {},
+        });
+      const a = await newSession("a");
+      const b = await newSession("b");
+      const agents = join(agentHome, "AGENTS.md");
+      const gemini = join(agentHome, "GEMINI.md");
+
+      const first = await post("/instructions/sync", {
+        sessionId: a.id,
+        files: [
+          { filename: "AGENTS.md", content: "# A" },
+          { filename: "GEMINI.md", content: "# A only" },
+        ],
+      });
+      expect(first.status).toBe(200);
+      await sessionDb.purge(a.id);
+
+      // B asks for other text: A is gone, so nothing blocks it.
+      const synced = await post("/instructions/sync", {
+        sessionId: b.id,
+        files: [{ filename: "AGENTS.md", content: "# B" }],
+      });
+      expect(synced.status).toBe(200);
+      const body = (await synced.json()) as {
+        conflicts: unknown[];
+        updated: string[];
+      };
+      expect(body.conflicts).toEqual([]);
+      expect(body.updated).toEqual(["AGENTS.md"]);
+      expect(readFileSync(agents, "utf8")).toBe("# B");
+      // A's file that nobody asks for any more is pruned in the same call.
+      expect(existsSync(gemini)).toBe(false);
+
+      const dir =
+        (
+          (await homeApp
+            .handle(
+              new Request(
+                `http://localhost/instructions?sessionId=${encodeURIComponent(b.id)}`,
+              ),
+            )
+            .then((r) => r.json())) as { workingDirectory?: string }
+        ).workingDirectory ?? agentHome;
+      expect(manifestDb.getFile(dir, "AGENTS.md")?.sessionIds).toEqual([b.id]);
+      expect(manifestDb.getFile(dir, "GEMINI.md")).toBeNull();
+
+      // B no longer wants the file: prune removes it.
+      const pruned = await post("/instructions/sync", {
+        sessionId: b.id,
+        files: [],
+      });
+      expect(pruned.status).toBe(200);
+      expect(existsSync(agents)).toBe(false);
+      expect(manifestDb.getFile(dir, "AGENTS.md")).toBeNull();
+    } finally {
+      rmSync(agentHome, { recursive: true, force: true });
+    }
+  });
+
+  it("lets a session delete a shared file that only a purged session also used", async () => {
+    const agentHome = mkdtempSync(
+      join(tmpdir(), "vibe-instr-shared-purge-del-"),
+    );
+    try {
+      const homeApp = createInstructionRoutes({
+        sessionDb,
+        manifestDb,
+        defaultWorkingDirectory: () => agentHome,
+      });
+      const ids: string[] = [];
+      for (const name of ["a", "b"]) {
+        const s = await sessionDb.create({
+          name,
+          agentType: "claude",
+          providerPlugin: "claude",
+          config: {},
+        });
+        ids.push(s.id);
+        const res = await homeApp.handle(
+          new Request("http://localhost/instructions/sync", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              sessionId: s.id,
+              files: [{ filename: "AGENTS.md", content: "# Shared" }],
+            }),
+          }),
+        );
+        expect(res.status).toBe(200);
+      }
+      await sessionDb.purge(ids[0] as string);
+      const del = await homeApp.handle(
+        new Request("http://localhost/instructions/delete", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ sessionId: ids[1], filename: "AGENTS.md" }),
+        }),
+      );
+      expect(del.status).toBe(200);
+      expect(((await del.json()) as { removed: boolean }).removed).toBe(true);
+      expect(existsSync(join(agentHome, "AGENTS.md"))).toBe(false);
+    } finally {
+      rmSync(agentHome, { recursive: true, force: true });
+    }
+  });
+
+  it("says what to do when the session is not known on the agent", async () => {
+    const res = await app.handle(
+      new Request("http://localhost/instructions/sync", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId: "missing", files: [] }),
+      }),
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string; code: string };
+    expect(body.error).toBe(NO_WORKING_DIRECTORY_ERROR);
+    expect(body.code).toBe("NO_WORKING_DIRECTORY");
   });
 });
