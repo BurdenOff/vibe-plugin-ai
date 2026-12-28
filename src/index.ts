@@ -20,6 +20,7 @@ import { QueueDatabase } from "./db/queue.js";
 import { FileDatabase } from "./db/files.js";
 import { InstructionManifestDatabase } from "./db/instruction-manifest.js";
 import { LaneDatabase } from "./db/lanes.js";
+import { BakeoffDatabase } from "./db/bakeoffs.js";
 import { SessionGitDatabase } from "./db/session-git.js";
 import { getDataDir } from "./db/data-dir.js";
 import { LaneService } from "./services/lanes.js";
@@ -53,6 +54,9 @@ import { createExportRoutes } from "./routes/export.js";
 import { createPostureRoutes } from "./routes/posture.js";
 import { AiPostureReporter } from "./services/ai-posture/reporter.js";
 import { createRunRoutes } from "./routes/run.js";
+import { createBakeoffRoutes } from "./routes/bakeoffs.js";
+import { BakeoffService, type InternalCall } from "./services/bakeoff.js";
+import { ReplyTurnStore } from "./services/reply-turns.js";
 import {
   runAiRunViaAgent,
   runAiSdkViaAgent,
@@ -476,6 +480,12 @@ export const createPlugin: VibePluginFactory = (
   let laneDb: LaneDatabase | null = null;
   let laneService: LaneService | null = null;
   let lanePruneTimer: ReturnType<typeof setInterval> | null = null;
+  // Bake-offs (BOFF-23751): one prompt on several harnesses, each in a lane.
+  let bakeoffDb: BakeoffDatabase | null = null;
+  let bakeoffService: BakeoffService | null = null;
+  // Background chat turns, shared by every router of this instance and by
+  // the bake-off watcher, so a turn started on one router is seen on all.
+  const replyTurns = new ReplyTurnStore();
   // Overlap warnings and commit traces of lanes (BOFF-23752, BOFF-23758).
   let localOverlaps: LocalOverlapService | null = null;
   let laneTracker: LaneTracker | null = null;
@@ -527,6 +537,7 @@ export const createPlugin: VibePluginFactory = (
     await Promise.all(
       [
         laneDb,
+        bakeoffDb,
         sessionGitDb,
         promptDb,
         contextDb,
@@ -569,6 +580,8 @@ export const createPlugin: VibePluginFactory = (
       instructionManifestDb &&
       laneDb &&
       laneService &&
+      bakeoffDb &&
+      bakeoffService &&
       sessionGitDb &&
       gitTracker
     ) {
@@ -590,6 +603,37 @@ export const createPlugin: VibePluginFactory = (
       audit: () => hostServicesRef?.audit,
       sessionActivity: (id) => sessions.getById(id)?.updatedAt ?? null,
       sessionBusy: (id) => sessions.getById(id)?.status === "processing",
+    });
+    bakeoffDb = new BakeoffDatabase(storage, kvLogger);
+    const logs = logDb;
+    const lanesForBakeoff = laneService;
+    bakeoffService = new BakeoffService({
+      db: bakeoffDb,
+      laneDb,
+      lanes: lanesForBakeoff,
+      sessionDb: sessions,
+      logDb: logs,
+      replyTurns,
+      getAIProvider: (name) => getAIProvider(name),
+      readiness: async (harness) => {
+        const providers = await listAIProvidersWithStatus();
+        const p = providers.find(
+          (x) => x.name === harness || x.pluginName === harness,
+        );
+        if (!p) return null;
+        return {
+          // Unknown state (no status check yet) is not treated as "not ready".
+          ready: p.ready !== false && p.installed !== false,
+          installed: p.installed !== false,
+          displayName: p.displayName,
+          ...(p.nextStep ? { nextStep: p.nextStep } : {}),
+          ...(p.statusMessage ? { statusMessage: p.statusMessage } : {}),
+        };
+      },
+      audit: () => hostServicesRef?.audit,
+      logger: {
+        warn: (msg) => hostServicesRef?.logger?.warn("ai-plugin", msg),
+      },
     });
     const inspector = new LaneInspector();
     localOverlaps = new LocalOverlapService(laneDb, inspector);
@@ -858,6 +902,20 @@ export const createPlugin: VibePluginFactory = (
         lanePruneTimer = setInterval(() => void pruneLanes(), LANE_PRUNE_MS);
         lanePruneTimer.unref?.();
       }
+      // Bake-offs (BOFF-23751): entrants that ran when the agent stopped are
+      // marked interrupted; their lanes and branches are kept.
+      if (bakeoffService) {
+        try {
+          const { interrupted } = await bakeoffService.recover();
+          if (interrupted > 0) {
+            log.info(
+              `Bake-offs: ${interrupted} entrants marked interrupted after restart`,
+            );
+          }
+        } catch (err) {
+          log.warn(`Bake-off recovery failed: ${String(err)}`);
+        }
+      }
       // Overlap reports and commit traces; both stay off until the service
       // says a vibe turned them on.
       laneTracker?.start();
@@ -913,6 +971,12 @@ export const createPlugin: VibePluginFactory = (
       if (lanePruneTimer) {
         clearInterval(lanePruneTimer);
         lanePruneTimer = null;
+      }
+      bakeoffService?.stop();
+      bakeoffService = null;
+      if (bakeoffDb) {
+        bakeoffDb.close();
+        bakeoffDb = null;
       }
       postureReporter?.stop();
       postureReporter = null;
@@ -995,6 +1059,28 @@ export const createPlugin: VibePluginFactory = (
       const tracker = requireDb(gitTracker, "SessionGitTracker");
 
       const app = new Elysia();
+      const internalCall: InternalCall = async (method, path, body) => {
+        const res = await app.handle(
+          new Request(`http://vibe-plugin-ai.internal${path}`, {
+            method,
+            ...(body
+              ? {
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(body),
+                }
+              : {}),
+          }),
+        );
+        // An unknown route answers with plain text: read it as no body.
+        const json: unknown = await res.json().catch(() => null);
+        return {
+          status: res.status,
+          json:
+            json !== null && typeof json === "object" && !Array.isArray(json)
+              ? (json as Record<string, unknown>)
+              : {},
+        };
+      };
 
       // Tool detection: the registered AI providers with their live state,
       // plus the known tools whose provider plugin is not installed yet
@@ -1025,6 +1111,7 @@ export const createPlugin: VibePluginFactory = (
           hostServices: deps?.hostServices,
           activity,
           lanes,
+          replyTurns,
         }),
         createLaneRoutes({
           laneDb: lanesDb,
@@ -1112,11 +1199,19 @@ export const createPlugin: VibePluginFactory = (
         }),
         createContextFileRoutes({ sessionDb: getSessionDb() }),
         createRunRoutes(runLookups),
+        createBakeoffRoutes({
+          bakeoffs: () => bakeoffService,
+          internal: () => internalCall,
+        }),
       ];
 
       for (const subRoute of subRoutes) {
         app.use(subRoute);
       }
+
+      // Bake-offs start sessions and proof checks through these same
+      // routes, so every check of a normal session applies to each entrant.
+      bakeoffService?.setInternalCall(internalCall);
 
       return app;
     },
