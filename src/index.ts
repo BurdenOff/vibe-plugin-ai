@@ -23,6 +23,11 @@ import { LaneDatabase } from "./db/lanes.js";
 import { SessionGitDatabase } from "./db/session-git.js";
 import { getDataDir } from "./db/data-dir.js";
 import { LaneService } from "./services/lanes.js";
+import {
+  LaneInspector,
+  LaneTracker,
+  LocalOverlapService,
+} from "./services/lane-tracking.js";
 import { SessionGitTracker } from "./services/session-git.js";
 import { createLaneRoutes } from "./routes/lanes.js";
 import { CloudApplyService } from "./services/cloud-apply.js";
@@ -236,6 +241,8 @@ export interface AIPluginServiceRegistry {
     service: unknown,
   ) => void;
   getProviderByName: <T>(type: string, name: string) => T | undefined;
+  /** A service another plugin or the agent registered (e.g. agent/bridge). */
+  getService?: <T>(pluginName: string, serviceName: string) => T | undefined;
   listProvidersForType: (type: string) => Array<{
     pluginName: string;
     isDefault: boolean;
@@ -470,6 +477,9 @@ export const createPlugin: VibePluginFactory = (
   let laneDb: LaneDatabase | null = null;
   let laneService: LaneService | null = null;
   let lanePruneTimer: ReturnType<typeof setInterval> | null = null;
+  // Overlap warnings and commit traces of lanes (BOFF-23752, BOFF-23758).
+  let localOverlaps: LocalOverlapService | null = null;
+  let laneTracker: LaneTracker | null = null;
   let sessionGitDb: SessionGitDatabase | null = null;
   let gitTracker: SessionGitTracker | null = null;
   let queueProcessor: QueueProcessor | null = null;
@@ -581,6 +591,23 @@ export const createPlugin: VibePluginFactory = (
       audit: () => hostServicesRef?.audit,
       sessionActivity: (id) => sessions.getById(id)?.updatedAt ?? null,
       sessionBusy: (id) => sessions.getById(id)?.status === "processing",
+    });
+    const inspector = new LaneInspector();
+    localOverlaps = new LocalOverlapService(laneDb, inspector);
+    laneTracker = new LaneTracker({
+      laneDb,
+      sessionDb,
+      inspector,
+      bridge: () =>
+        hostServicesRef?.serviceRegistry?.getService?.<unknown>(
+          "agent",
+          "bridge",
+        ),
+      toolVersion: readPackageVersion(),
+      log: (level, msg) =>
+        level === "warn"
+          ? hostServicesRef?.logger?.warn("ai-plugin", msg)
+          : hostServicesRef?.logger?.info("ai-plugin", msg),
     });
     // Session git links (BOFF-23756): which branches a session worked on,
     // read when it produces output, so it can be matched to its PR. Opened
@@ -832,6 +859,9 @@ export const createPlugin: VibePluginFactory = (
         lanePruneTimer = setInterval(() => void pruneLanes(), LANE_PRUNE_MS);
         lanePruneTimer.unref?.();
       }
+      // Overlap reports and commit traces; both stay off until the service
+      // says a vibe turned them on.
+      laneTracker?.start();
 
       // AI tool posture (BOFF-23757): asks the workspace whether the owner
       // shares posture, now and every six hours; reads nothing while not.
@@ -887,6 +917,9 @@ export const createPlugin: VibePluginFactory = (
       }
       postureReporter?.stop();
       postureReporter = null;
+      laneTracker?.stop();
+      laneTracker = null;
+      localOverlaps = null;
       if (laneService) {
         // Stop setup commands with the agent; the lane records them as
         // stopped on the next start.
@@ -997,6 +1030,8 @@ export const createPlugin: VibePluginFactory = (
         createLaneRoutes({
           laneDb: lanesDb,
           lanes,
+          overlaps: () => localOverlaps,
+          tracker: () => laneTracker,
           cloudApply: new CloudApplyService({
             lanes,
             audit: () => deps?.hostServices?.audit,

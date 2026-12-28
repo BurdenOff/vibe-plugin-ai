@@ -21,6 +21,16 @@
  *   POST /lanes/prune                Close lanes whose folder is gone, finish
  *                                    idle lanes that hold no work, drop old
  *                                    finished records (`dryRun` to preview).
+ *   GET  /lanes/overlaps             Active lanes of this agent that change
+ *                                    the same paths of the same repository
+ *                                    (BOFF-23752, step 1; nothing leaves the
+ *                                    machine).
+ *   GET  /lanes/tracking             State of the cross-machine overlap
+ *                                    reports and of commit tracing
+ *                                    (BOFF-23752 step 2, BOFF-23758).
+ *   POST /lanes/:id/push-trace-notes Push the lane's commit trace notes
+ *                                    (refs/notes/vibecontrols) to a remote.
+ *                                    Only ever on this explicit request.
  *   POST /lanes/cloud-apply          Apply a cloud coding job's patch to a
  *                                    new lane at its base commit (BOFF-23753;
  *                                    see services/cloud-apply.ts). Never
@@ -34,7 +44,18 @@ import { Elysia, t } from "elysia";
 import type { LaneDatabase } from "../db/lanes.js";
 import type { SessionDatabase } from "../db/sessions.js";
 import type { CloudApplyService } from "../services/cloud-apply.js";
-import { LaneError, type LaneService } from "../services/lanes.js";
+import { TRACE_NOTES_REF } from "../services/commit-trace-format.js";
+import type {
+  LaneTracker,
+  LocalOverlapResult,
+  LocalOverlapService,
+} from "../services/lane-tracking.js";
+import {
+  type GitRunner,
+  LaneError,
+  type LaneService,
+  runGit,
+} from "../services/lanes.js";
 import {
   laneSetupCommandsAllowed,
   type RemoteGateHostServices,
@@ -46,9 +67,25 @@ export interface LaneRouteDeps {
   sessionDb: SessionDatabase;
   /** Decides whether setup commands may run for the caller. */
   hostServices?: RemoteGateHostServices | null;
+  /** Overlaps between this agent's lanes (BOFF-23752); absent in old hosts. */
+  overlaps?: () => LocalOverlapService | null;
+  /** Cross-machine reports and commit traces (BOFF-23752, BOFF-23758). */
+  tracker?: () => LaneTracker | null;
+  git?: GitRunner;
   /** Applies cloud job patches; the route answers 404 without it. */
   cloudApply?: CloudApplyService | null;
 }
+
+/** A remote name `git push` accepts without reading it as an option. */
+const REMOTE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+/** What the lane list says when the overlap check could not run. */
+const OVERLAPS_UNAVAILABLE: LocalOverlapResult = {
+  state: "unavailable",
+  byLane: {},
+  partialLanes: [],
+  checkedAt: new Date(0).toISOString(),
+};
 
 /** Sends a LaneError as its JSON body; anything else is rethrown. */
 export function laneErrorResponse(
@@ -64,6 +101,28 @@ export function laneErrorResponse(
 
 export function createLaneRoutes(deps: LaneRouteDeps) {
   const { laneDb, lanes, sessionDb, hostServices, cloudApply } = deps;
+  const git = deps.git ?? runGit;
+
+  /** Local overlaps; "unavailable" rather than a false "no overlap". */
+  const readOverlaps = async (): Promise<LocalOverlapResult> => {
+    const svc = deps.overlaps?.();
+    if (!svc) return OVERLAPS_UNAVAILABLE;
+    try {
+      return await svc.overlaps();
+    } catch {
+      return OVERLAPS_UNAVAILABLE;
+    }
+  };
+
+  const trackingState = () => {
+    const tracker = deps.tracker?.();
+    return tracker ? tracker.getStatus() : null;
+  };
+
+  const laneEnded = (laneId: string) => {
+    deps.overlaps?.()?.invalidate();
+    deps.tracker?.()?.laneEnded(laneId);
+  };
 
   const limits = () => ({
     max: lanes.maxLanes,
@@ -96,11 +155,24 @@ export function createLaneRoutes(deps: LaneRouteDeps) {
             offset: query.offset ? Number.parseInt(query.offset, 10) : 0,
           },
         );
+        const [items, overlaps] = await Promise.all([
+          lanes.views(page.items),
+          readOverlaps(),
+        ]);
         return {
-          items: await lanes.views(page.items),
+          items: items.map((item) => ({
+            ...item,
+            overlaps: overlaps.byLane[item.id] ?? [],
+            overlapPartial: overlaps.partialLanes.includes(item.id),
+          })),
           total: page.total,
           hasMore: page.hasMore,
           limits: limits(),
+          overlapCheck: {
+            state: overlaps.state,
+            checkedAt: overlaps.checkedAt,
+          },
+          tracking: trackingState(),
         };
       },
       {
@@ -114,6 +186,12 @@ export function createLaneRoutes(deps: LaneRouteDeps) {
         }),
       },
     )
+    .get("/lanes/overlaps", async () => readOverlaps())
+    .get("/lanes/tracking", () => ({
+      tracking: trackingState(),
+      // False means this plugin build has no tracker (never "off").
+      supported: Boolean(deps.tracker?.()),
+    }))
     .get(
       "/lanes/:id",
       async ({ params, set }) => {
@@ -168,10 +246,12 @@ export function createLaneRoutes(deps: LaneRouteDeps) {
           ? sessionDb.getById(lane.sessionId)
           : null;
         try {
-          return await lanes.finish(params.id, {
+          const result = await lanes.finish(params.id, {
             confirm: body?.confirm,
             sessionBusy: session?.status === "processing",
           });
+          laneEnded(params.id);
+          return result;
         } catch (err) {
           return laneErrorResponse(err, set);
         }
@@ -209,6 +289,8 @@ export function createLaneRoutes(deps: LaneRouteDeps) {
             vibeId: body.vibeId ?? null,
             createdByUserId: body.createdByUserId ?? null,
           });
+          // The new lane changes files: the overlap list must see it.
+          deps.overlaps?.()?.invalidate();
           set.status = 201;
           return result;
         } catch (err) {
@@ -274,5 +356,65 @@ export function createLaneRoutes(deps: LaneRouteDeps) {
         }
       },
       { params: t.Object({ id: t.String() }) },
+    )
+    .post(
+      "/lanes/:id/push-trace-notes",
+      async ({ params, body, set }) => {
+        const lane = laneDb.getById(params.id);
+        if (!lane || lane.status === "finished") {
+          set.status = 404;
+          return {
+            error: "Lane not found or finished",
+            code: "LANE_NOT_FOUND",
+            nextStep: "Push trace notes from an active lane.",
+          };
+        }
+        const remote = body?.remote ?? "origin";
+        if (!REMOTE_NAME_RE.test(remote)) {
+          set.status = 400;
+          return {
+            error: "Not a valid remote name",
+            code: "BAD_REMOTE",
+            nextStep: "Use the name of a configured remote, such as origin.",
+          };
+        }
+        const has = await git(
+          ["show-ref", "--verify", "--quiet", TRACE_NOTES_REF],
+          lane.worktreePath,
+        );
+        if (has.code !== 0) {
+          set.status = 409;
+          return {
+            error: "This repository has no commit trace notes yet",
+            code: "NO_TRACE_NOTES",
+            nextStep:
+              "Turn on 'Link commits to AI sessions' for the vibe and commit in the lane first.",
+          };
+        }
+        const push = await git(
+          ["push", remote, `${TRACE_NOTES_REF}:${TRACE_NOTES_REF}`],
+          lane.worktreePath,
+        );
+        hostServices?.audit?.emit("ai.lane.trace_notes_pushed", {
+          laneId: lane.id,
+          remote,
+          ok: push.code === 0,
+        });
+        if (push.code !== 0) {
+          set.status = 502;
+          return {
+            error: "git push of the trace notes failed",
+            code: "PUSH_FAILED",
+            detail: push.stderr.trim().slice(0, 500),
+            nextStep:
+              "Check that you can push to the remote from this machine, then try again.",
+          };
+        }
+        return { pushed: true, remote, ref: TRACE_NOTES_REF };
+      },
+      {
+        params: t.Object({ id: t.String() }),
+        body: t.Optional(t.Object({ remote: t.Optional(t.String()) })),
+      },
     );
 }
