@@ -22,6 +22,7 @@ import {
   conflictFilesFrom,
   normaliseRemote,
   parseRemotes,
+  submodulePathsIn,
 } from "../../services/cloud-apply.js";
 import { LaneError, LaneService, runGit } from "../../services/lanes.js";
 import { createMockStorage } from "../helpers/mock-storage.js";
@@ -163,7 +164,64 @@ describe("cloud-apply helpers", () => {
   });
 });
 
+describe("submodule pointers", () => {
+  it("names the paths whose gitlink the patch changes", () => {
+    const diff = [
+      "diff --git a/vendor/lib b/vendor/lib",
+      "index 1111111..2222222 160000",
+      "--- a/vendor/lib",
+      "+++ b/vendor/lib",
+      "@@ -1 +1 @@",
+      "-Subproject commit 1111111",
+      "+Subproject commit 2222222",
+      "diff --git a/deps/new b/deps/new",
+      "new file mode 160000",
+      "index 0000000..3333333",
+      "diff --git a/a.txt b/a.txt",
+      "index 1111111..2222222 100644",
+    ].join("\n");
+    expect(submodulePathsIn(diff)).toEqual(["vendor/lib", "deps/new"]);
+    expect(submodulePathsIn("diff --git a/a b/a\nindex 1..2 100644\n")).toEqual(
+      [],
+    );
+  });
+});
+
 describe("CloudApplyService", () => {
+  it("keeps an added file that the checkout's ignore rules match", async () => {
+    writeFileSync(path.join(repo, ".git", "info", "exclude"), "*.log\n");
+    const seed = path.join(tmp, "seed");
+    writeFileSync(path.join(seed, "build.log"), "kept\n");
+    await git(["add", "-f", "build.log"], seed);
+    const ignoredPatch = `${await git(["diff", "--cached", "--binary"], seed)}\n`;
+    await git(["reset", "-q", "--hard"], seed);
+    const { service } = await make();
+    const result = await service.apply(input({ diff: ignoredPatch }));
+    expect(result.appliedFiles).toEqual(["build.log"]);
+    expect(
+      await git(["status", "--porcelain"], result.lane.worktreePath),
+    ).toContain("build.log");
+  });
+
+  it("refuses a patch that changes a submodule pointer and makes no lane", async () => {
+    const { service, laneDb } = await make();
+    const diff = [
+      "diff --git a/vendor/lib b/vendor/lib",
+      "index 1111111111111111111111111111111111111111..2222222222222222222222222222222222222222 160000",
+      "--- a/vendor/lib",
+      "+++ b/vendor/lib",
+      "@@ -1 +1 @@",
+      "-Subproject commit 1111111111111111111111111111111111111111",
+      "+Subproject commit 2222222222222222222222222222222222222222",
+      "",
+    ].join("\n");
+    const err = await service.apply(input({ diff })).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(LaneError);
+    expect((err as LaneError).code).toBe("LANE_PATCH_INVALID");
+    expect((err as LaneError).details["files"]).toEqual(["vendor/lib"]);
+    expect(laneDb.open()).toHaveLength(0);
+  });
+
   it("applies the patch uncommitted in a new lane at the base commit", async () => {
     const { service, events, laneDb } = await make();
     const result = await service.apply(input());

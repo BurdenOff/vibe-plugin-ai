@@ -137,6 +137,32 @@ export function parseRemotes(
   return remotes;
 }
 
+/**
+ * Paths whose submodule pointer (a gitlink, mode 160000) the patch changes. A worktree-only
+ * `git apply` cannot record a new gitlink, so such a patch would report success while
+ * silently dropping that part; the apply refuses it instead.
+ */
+export function submodulePathsIn(diff: string): string[] {
+  const paths: string[] = [];
+  let current: string | null = null;
+  for (const line of diff.split("\n")) {
+    const header = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+    if (header) {
+      current = header[2] ?? null;
+      continue;
+    }
+    if (
+      current !== null &&
+      (/^(new file|deleted file|old|new) mode 160000\s*$/.test(line) ||
+        /^index [0-9a-f]+\.\.[0-9a-f]+ 160000\s*$/.test(line)) &&
+      !paths.includes(current)
+    ) {
+      paths.push(current);
+    }
+  }
+  return paths;
+}
+
 /** Files `git apply --check` names in its errors, without duplicates. */
 export function conflictFilesFrom(stderr: string): string[] {
   const files = new Set<string>();
@@ -252,6 +278,16 @@ export class CloudApplyService {
       );
     }
 
+    const submodules = submodulePathsIn(input.diff);
+    if (submodules.length > 0) {
+      throw new LaneError(
+        "LANE_PATCH_INVALID",
+        `The patch changes the submodule pointer of ${submodules.slice(0, 5).join(", ")}${submodules.length > 5 ? ` and ${submodules.length - 5} more` : ""}, which this agent cannot apply to a lane.`,
+        "Download the patch and apply it yourself with `git apply --index`, then update the submodule.",
+        { files: submodules },
+      );
+    }
+
     const info = await this.lanes.inspectRepo(input.repoPath);
     if (!info.isGitRepo || !info.repoRoot) {
       throw new LaneError(
@@ -304,7 +340,7 @@ export class CloudApplyService {
     });
 
     const check = await this.gitWithInput(
-      ["apply", "--check", "--whitespace=nowarn", "-"],
+      ["apply", "--check", "--intent-to-add", "--whitespace=nowarn", "-"],
       lane.worktreePath,
       input.diff,
     );
@@ -321,8 +357,11 @@ export class CloudApplyService {
       );
     }
 
+    // --intent-to-add records new files in the lane's index (without staging their content),
+    // so a file the checkout's ignore rules match still shows in the lane's changes and is
+    // protected by the unsaved-work check when the lane is finished.
     const applied = await this.gitWithInput(
-      ["apply", "--whitespace=nowarn", "-"],
+      ["apply", "--intent-to-add", "--whitespace=nowarn", "-"],
       lane.worktreePath,
       input.diff,
     );
