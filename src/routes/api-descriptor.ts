@@ -588,6 +588,30 @@ const AI_ENDPOINTS: EndpointDescriptor[] = [
   },
   {
     method: "POST",
+    path: "/api/ai/rules/suggest/preview",
+    description:
+      "Suggest rules: how many of the requester's own messages in a vibe would be read, the cost estimate, runs left today and the providers that can answer",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/rules/suggest",
+    description:
+      "Suggest rules: start a run that asks the chosen provider for up to 5 rules from the requester's own repeated corrections in a vibe (one at a time, 10 a day)",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/rules/suggest/status",
+    description:
+      "Suggest rules: a run's state and, when done, its suggestions with their source messages (only for the person who started it)",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/rules/suggest/feedback",
+    description:
+      "Suggest rules: record how many suggestions were accepted and dismissed (counts only)",
+  },
+  {
+    method: "POST",
     path: "/api/ai/posture/check",
     description:
       "Check AI tool posture now (only while the owner shares it; at most once per 5 minutes)",
