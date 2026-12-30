@@ -499,6 +499,12 @@ it from the New Session dialog and shows the comparison.
   before anything starts. If one entrant cannot start (for example its
   harness is signed out), the sessions and lanes already made are removed
   again.
+- **Entrants change code, so they run in CLI mode.** A harness's SDK mode
+  (used by default when an API key is set) can only chat and cannot change a
+  file, so every entrant runs through the harness's command-line tool, which
+  uses the same key or sign-in. A harness without a command-line tool on the
+  agent, or one that only has an SDK mode, is refused before anything starts
+  with `BAKEOFF_HARNESS_CHAT_ONLY` and the install step.
 - **Same rules as a session.** Entrants are started through the agent's own
   session routes, so the permission-mode checks and the remote Full Auto gate
   apply to each of them. A bake-off never raises the mode you picked. Only

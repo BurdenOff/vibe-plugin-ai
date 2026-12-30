@@ -99,6 +99,7 @@ export type BakeoffErrorCode =
   | "BAKEOFF_TIME_LIMIT_REQUIRED"
   | "BAKEOFF_HARNESS_UNKNOWN"
   | "BAKEOFF_HARNESS_NOT_READY"
+  | "BAKEOFF_HARNESS_CHAT_ONLY"
   | "BAKEOFF_NOT_GIT"
   | "BAKEOFF_BASE_NOT_FOUND"
   | "BAKEOFF_LANE_LIMIT"
@@ -118,6 +119,7 @@ const STATUS_BY_CODE: Record<BakeoffErrorCode, number> = {
   BAKEOFF_TIME_LIMIT_REQUIRED: 400,
   BAKEOFF_HARNESS_UNKNOWN: 400,
   BAKEOFF_HARNESS_NOT_READY: 409,
+  BAKEOFF_HARNESS_CHAT_ONLY: 409,
   BAKEOFF_NOT_GIT: 409,
   BAKEOFF_BASE_NOT_FOUND: 400,
   BAKEOFF_LANE_LIMIT: 409,
@@ -230,6 +232,8 @@ export interface BakeoffServiceOptions {
   /** Install and sign-in state of a harness; absent = trust registration. */
   readiness?: (harness: string) => Promise<ProviderReadiness | null>;
   audit?: () => BakeoffAuditSink | undefined;
+  /** Is a harness's command-line tool on the agent's PATH? (tests) */
+  findCli?: (binary: string) => boolean;
   git?: GitRunner;
   now?: () => Date;
   logger?: { warn(msg: string): void };
@@ -370,6 +374,63 @@ function errorText(json: Record<string, unknown>, fallback: string): string {
   return next ? `${msg} ${next}` : msg;
 }
 
+/** The parts of a registered AI provider that decide an entrant's mode. */
+interface ModeProvider {
+  getMode?: () => "sdk" | "cli";
+  getSupportedModes?: () => Array<"sdk" | "cli">;
+  getCliLaunchSpec?: () => { binary: string } | null;
+  getDisplayName?: () => string;
+}
+
+/** Is `binary` on the agent's PATH? */
+export function cliOnPath(binary: string): boolean {
+  if (!binary) return false;
+  try {
+    return typeof Bun !== "undefined" && typeof Bun.which === "function"
+      ? Boolean(Bun.which(binary, { PATH: process.env.PATH }))
+      : false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The execution mode an entrant runs in. A bake-off compares changes to the
+ * code, so every entrant runs in CLI mode: the harnesses' SDK modes only
+ * chat and cannot change a file in the lane. The provider's own default
+ * (SDK whenever an API key is set) is not used, and an explicit "sdk" from
+ * an older app is replaced by CLI too. A harness that has no CLI on this
+ * agent is refused before anything starts, with the next step to fix it.
+ */
+export function resolveEntrantMode(
+  harness: string,
+  provider: unknown,
+  findCli: (binary: string) => boolean = cliOnPath,
+): "cli" {
+  const p = (provider ?? {}) as ModeProvider;
+  const name = p.getDisplayName?.() ?? harness;
+  const supported = p.getSupportedModes?.() ?? [p.getMode?.() ?? "cli"];
+  if (!supported.includes("cli")) {
+    throw new BakeoffError(
+      "BAKEOFF_HARNESS_CHAT_ONLY",
+      `${name} can only chat on this agent (SDK mode), so it cannot change files in a lane.`,
+      "Pick a harness with a command-line tool, such as Claude Code, Codex, Gemini CLI or OpenCode.",
+      { harness },
+    );
+  }
+  const spec =
+    typeof p.getCliLaunchSpec === "function" ? p.getCliLaunchSpec() : null;
+  if (spec && !findCli(spec.binary)) {
+    throw new BakeoffError(
+      "BAKEOFF_HARNESS_CHAT_ONLY",
+      `${name} has no command-line tool on this agent (${spec.binary} was not found), and its SDK mode can only chat, so it cannot change files in a lane.`,
+      `Install the ${spec.binary} command on the agent machine and sign in to it, then start the bake-off again.`,
+      { harness, binary: spec.binary },
+    );
+  }
+  return "cli";
+}
+
 function harnessLabel(e: BakeoffEntrantInput | BakeoffEntrant): string {
   return e.model ? `${e.harness} ${e.model}` : e.harness;
 }
@@ -386,6 +447,7 @@ export class BakeoffService {
   private readonly getAIProvider: (name: string) => unknown;
   private readonly readiness: BakeoffServiceOptions["readiness"];
   private readonly audit: () => BakeoffAuditSink | undefined;
+  private readonly findCli: (binary: string) => boolean;
   private readonly git: GitRunner;
   private readonly now: () => Date;
   private readonly logger: BakeoffServiceOptions["logger"];
@@ -411,6 +473,7 @@ export class BakeoffService {
     this.getAIProvider = opts.getAIProvider;
     this.readiness = opts.readiness;
     this.audit = opts.audit ?? (() => undefined);
+    this.findCli = opts.findCli ?? cliOnPath;
     this.git = opts.git ?? runGit;
     this.now = opts.now ?? (() => new Date());
     this.logger = opts.logger;
@@ -606,9 +669,12 @@ export class BakeoffService {
       );
     }
 
-    // Harnesses: registered and, where the agent can tell, signed in.
+    // Harnesses: registered, able to change files and, where the agent can
+    // tell, signed in.
+    const modes: Array<"cli"> = [];
     for (const e of input.entrants) {
-      if (!this.getAIProvider(e.harness)) {
+      const provider = this.getAIProvider(e.harness);
+      if (!provider) {
         throw new BakeoffError(
           "BAKEOFF_HARNESS_UNKNOWN",
           `${e.harness} is not installed on this agent.`,
@@ -616,6 +682,7 @@ export class BakeoffService {
           { harness: e.harness },
         );
       }
+      modes.push(resolveEntrantMode(e.harness, provider, this.findCli));
       const state = this.readiness ? await this.readiness(e.harness) : null;
       if (state && !state.ready) {
         throw new BakeoffError(
@@ -695,7 +762,7 @@ export class BakeoffService {
         id: `e${i + 1}`,
         harness: e.harness,
         model: e.model ?? null,
-        mode: e.mode ?? null,
+        mode: modes[i] ?? "cli",
         permissionMode: e.permissionMode ?? null,
         sessionId: null,
         laneId: null,
@@ -794,6 +861,9 @@ export class BakeoffService {
       const res = await call("POST", `/sessions/${e.sessionId}/send`, {
         prompt: record.prompt,
         background: true,
+        // The provider's mode is shared by its sessions: set it again for
+        // this turn so another session cannot switch the entrant to chat.
+        ...(e.mode ? { mode: e.mode } : {}),
         ...(e.model ? { model: e.model } : {}),
         ...(e.permissionMode ? { permissionMode: e.permissionMode } : {}),
       });
