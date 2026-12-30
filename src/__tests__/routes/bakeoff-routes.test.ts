@@ -26,6 +26,8 @@ import { createSessionRoutes } from "../../routes/sessions.js";
 import {
   BakeoffError,
   BakeoffService,
+  type CliLookupHost,
+  findCliBinary,
   type InternalCall,
   median,
   resolveEntrantMode,
@@ -423,6 +425,116 @@ describe("entrant mode", () => {
 
   it("treats a provider without mode methods as CLI", () => {
     expect(resolveEntrantMode("aider", {}, () => true)).toBe("cli");
+  });
+});
+
+describe("harness CLI lookup", () => {
+  function host(
+    files: string[],
+    over: Partial<CliLookupHost> = {},
+  ): CliLookupHost {
+    const set = new Set(files);
+    return {
+      platform: "linux",
+      env: { PATH: "/usr/bin:/bin" },
+      home: "/home/dev",
+      exists: (p) => set.has(p),
+      ...over,
+    };
+  }
+
+  it("finds a CLI on the agent's PATH first", () => {
+    expect(
+      findCliBinary(
+        "claude",
+        host(["/usr/bin/claude", "/home/dev/.local/bin/claude"]),
+      ),
+    ).toBe("/usr/bin/claude");
+  });
+
+  it("finds Claude Code in ~/.local/bin when the agent's PATH is short (systemd, launchd)", () => {
+    expect(findCliBinary("claude", host(["/home/dev/.local/bin/claude"]))).toBe(
+      "/home/dev/.local/bin/claude",
+    );
+  });
+
+  it("finds a CLI in Bun's global bin, honouring BUN_INSTALL", () => {
+    expect(findCliBinary("codex", host(["/home/dev/.bun/bin/codex"]))).toBe(
+      "/home/dev/.bun/bin/codex",
+    );
+    expect(
+      findCliBinary(
+        "codex",
+        host(["/opt/bun/bin/codex"], {
+          env: { PATH: "/usr/bin", BUN_INSTALL: "/opt/bun" },
+        }),
+      ),
+    ).toBe("/opt/bun/bin/codex");
+  });
+
+  it("finds a CLI in npm's per-user prefix, /usr/local/bin and Homebrew", () => {
+    expect(
+      findCliBinary("gemini", host(["/home/dev/.npm-global/bin/gemini"])),
+    ).toBe("/home/dev/.npm-global/bin/gemini");
+    expect(findCliBinary("aider", host(["/usr/local/bin/aider"]))).toBe(
+      "/usr/local/bin/aider",
+    );
+    expect(
+      findCliBinary(
+        "opencode",
+        host(["/opt/homebrew/bin/opencode"], { platform: "darwin" }),
+      ),
+    ).toBe("/opt/homebrew/bin/opencode");
+  });
+
+  it("finds a CLI the plugins' installer put into the tool cache", () => {
+    expect(
+      findCliBinary(
+        "opencode",
+        host(["/home/dev/.boff/vibecontrols/tools/opencode/opencode"]),
+      ),
+    ).toBe("/home/dev/.boff/vibecontrols/tools/opencode/opencode");
+  });
+
+  it("uses Windows executable names and npm's AppData folder", () => {
+    expect(
+      findCliBinary(
+        "claude",
+        host(["/Users/dev/AppData/Roaming/npm/claude.cmd"], {
+          platform: "win32",
+          env: { Path: "C:/Windows", APPDATA: "/Users/dev/AppData/Roaming" },
+          home: "/Users/dev",
+        }),
+      ),
+    ).toBe("/Users/dev/AppData/Roaming/npm/claude.cmd");
+  });
+
+  it("returns null when the CLI is nowhere", () => {
+    expect(findCliBinary("claude", host([]))).toBeNull();
+    expect(findCliBinary("", host(["/usr/bin/"]))).toBeNull();
+  });
+
+  it("lets a bake-off use a CLI found outside PATH instead of refusing it", () => {
+    const provider = {
+      getMode: () => "sdk" as const,
+      getSupportedModes: () => ["sdk" as const, "cli" as const],
+      getCliLaunchSpec: () => ({ binary: "claude" }),
+    };
+    const h = host(["/home/dev/.local/bin/claude"]);
+    expect(
+      resolveEntrantMode(
+        "claude",
+        provider,
+        (b) => findCliBinary(b, h) !== null,
+      ),
+    ).toBe("cli");
+    expect(() =>
+      resolveEntrantMode(
+        "claude",
+        provider,
+        (b) => findCliBinary(b, host([])) !== null,
+      ),
+    ).toThrow("claude was not found");
   });
 });
 

@@ -33,6 +33,9 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type {
   BakeoffDatabase,
   BakeoffEntrant,
@@ -382,16 +385,87 @@ interface ModeProvider {
   getDisplayName?: () => string;
 }
 
-/** Is `binary` on the agent's PATH? */
-export function cliOnPath(binary: string): boolean {
-  if (!binary) return false;
-  try {
-    return typeof Bun !== "undefined" && typeof Bun.which === "function"
-      ? Boolean(Bun.which(binary, { PATH: process.env.PATH }))
-      : false;
-  } catch {
-    return false;
+/** What `findCliBinary` reads from the machine (replaced in tests). */
+export interface CliLookupHost {
+  platform: NodeJS.Platform;
+  env: Record<string, string | undefined>;
+  home: string;
+  exists: (path: string) => boolean;
+}
+
+function cliLookupHost(): CliLookupHost {
+  return {
+    platform: process.platform,
+    env: process.env,
+    // HOME first, as the harness plugins do: Bun's os.homedir() reads the
+    // passwd entry, so an agent started with another HOME would look in the
+    // wrong place.
+    home: process.env["HOME"] || process.env["USERPROFILE"] || homedir(),
+    exists: existsSync,
+  };
+}
+
+/**
+ * Bin folders global CLIs are installed into that are often missing from
+ * the agent's PATH (an agent run by systemd or launchd gets a short PATH).
+ * Same list and order as `extraBinDirs` in the harness plugins'
+ * vendor-cli.ts (BOFF-33913): Bun's global bin, `~/.local/bin` (the official
+ * Claude installer, pipx, uv), npm's per-user prefix, then the system and
+ * Homebrew folders, or npm's `%APPDATA%\npm` on Windows.
+ */
+export function cliExtraBinDirs(host: CliLookupHost): string[] {
+  const dirs: string[] = [];
+  const bunInstall = host.env["BUN_INSTALL"];
+  dirs.push(join(bunInstall || join(host.home, ".bun"), "bin"));
+  dirs.push(join(host.home, ".local", "bin"));
+  dirs.push(join(host.home, ".npm-global", "bin"));
+  if (host.platform === "win32") {
+    if (host.env["APPDATA"]) dirs.push(join(host.env["APPDATA"], "npm"));
+    if (host.env["LOCALAPPDATA"])
+      dirs.push(join(host.env["LOCALAPPDATA"], "Programs", "bin"));
+  } else {
+    dirs.push("/usr/local/bin", "/opt/homebrew/bin");
   }
+  return dirs;
+}
+
+/**
+ * Find a harness CLI the way the harness plugins do (`resolveCli` in their
+ * vendor-cli.ts): the agent's current PATH, then the extra bin folders, then
+ * the tool cache `~/.boff/vibecontrols/tools/<cli>` that the plugins'
+ * installer fills. Returns the absolute path, or null when it is missing.
+ * A plain PATH lookup would refuse working installs, for example a Claude
+ * Code in `~/.local/bin` on an agent that runs as a service.
+ */
+export function findCliBinary(
+  binary: string,
+  host: CliLookupHost = cliLookupHost(),
+): string | null {
+  if (!binary) return null;
+  const win = host.platform === "win32";
+  const pathDirs = (host.env["PATH"] ?? host.env["Path"] ?? "")
+    .split(win ? ";" : ":")
+    .filter(Boolean);
+  const toolCache = join(host.home, ".boff", "vibecontrols", "tools", binary);
+  const names = win
+    ? [`${binary}.exe`, `${binary}.cmd`, `${binary}.bat`, binary]
+    : [binary];
+  try {
+    for (const dir of [...pathDirs, ...cliExtraBinDirs(host), toolCache]) {
+      for (const name of names) {
+        const full = join(dir, name);
+        if (host.exists(full)) return full;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/** Is the harness CLI `binary` installed on this agent? */
+export function cliInstalled(binary: string): boolean {
+  return findCliBinary(binary) !== null;
 }
 
 /**
@@ -405,7 +479,7 @@ export function cliOnPath(binary: string): boolean {
 export function resolveEntrantMode(
   harness: string,
   provider: unknown,
-  findCli: (binary: string) => boolean = cliOnPath,
+  findCli: (binary: string) => boolean = cliInstalled,
 ): "cli" {
   const p = (provider ?? {}) as ModeProvider;
   const name = p.getDisplayName?.() ?? harness;
@@ -473,7 +547,7 @@ export class BakeoffService {
     this.getAIProvider = opts.getAIProvider;
     this.readiness = opts.readiness;
     this.audit = opts.audit ?? (() => undefined);
-    this.findCli = opts.findCli ?? cliOnPath;
+    this.findCli = opts.findCli ?? cliInstalled;
     this.git = opts.git ?? runGit;
     this.now = opts.now ?? (() => new Date());
     this.logger = opts.logger;
