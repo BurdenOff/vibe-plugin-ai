@@ -49,6 +49,11 @@ import { createExportRoutes } from "./routes/export.js";
 import { createPostureRoutes } from "./routes/posture.js";
 import { AiPostureReporter } from "./services/ai-posture/reporter.js";
 import { createRunRoutes } from "./routes/run.js";
+import { createRuleSuggestRoutes } from "./routes/rule-suggest.js";
+import {
+  RuleSuggestService,
+  type RuleSuggestProvider,
+} from "./services/rule-suggest.js";
 import { createBakeoffRoutes } from "./routes/bakeoffs.js";
 import { BakeoffService, type InternalCall } from "./services/bakeoff.js";
 import { ReplyTurnStore } from "./services/reply-turns.js";
@@ -804,6 +809,41 @@ export const createPlugin: VibePluginFactory = (
     getSessionProvider: () => pickFirstSessionProvider(),
   };
 
+  // "Suggest rules" (BOFF-23755): one service per plugin instance, so a run
+  // started through one createRoutes call is readable through the next.
+  let ruleSuggest: RuleSuggestService | null = null;
+  const isSuggestProvider = (value: unknown): value is RuleSuggestProvider =>
+    typeof value === "object" && value !== null;
+  const getRuleSuggest = (): RuleSuggestService => {
+    ruleSuggest ??= new RuleSuggestService({
+      listSessions: () => getSessionDb().store.all(),
+      listInputLogs: (sessionId) =>
+        getLogDb().getBySession(sessionId, { types: ["input"], limit: 2000 })
+          .items,
+      getProvider: (name) => {
+        const provider = getAIProvider(name);
+        return isSuggestProvider(provider) ? provider : undefined;
+      },
+      listProviders: () =>
+        listAIProviders().map((p) => {
+          const provider = getAIProvider(p.pluginName);
+          const hasSdk =
+            isSuggestProvider(provider) &&
+            typeof provider.sdkOneShot === "function" &&
+            p.modes.sdk;
+          return {
+            name: p.pluginName,
+            displayName: p.displayName,
+            ready: p.ready ?? null,
+            canSuggest: hasSdk,
+            ...(p.statusMessage ? { statusMessage: p.statusMessage } : {}),
+          };
+        }),
+      audit: () => hostServicesRef?.audit,
+    });
+    return ruleSuggest;
+  };
+
   const PLUGIN_NAME = "ai";
   function readPackageVersion(): string {
     try {
@@ -1220,6 +1260,7 @@ export const createPlugin: VibePluginFactory = (
         }),
         createContextFileRoutes({ sessionDb: getSessionDb() }),
         createRunRoutes(runLookups),
+        createRuleSuggestRoutes(getRuleSuggest),
         createBakeoffRoutes({
           bakeoffs: () => bakeoffService,
           internal: () => internalCall,
