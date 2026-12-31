@@ -24,9 +24,13 @@ import { createBakeoffRoutes } from "../../routes/bakeoffs.js";
 import { createLaneRoutes } from "../../routes/lanes.js";
 import { createSessionRoutes } from "../../routes/sessions.js";
 import {
+  BakeoffError,
   BakeoffService,
+  type CliLookupHost,
+  findCliBinary,
   type InternalCall,
   median,
+  resolveEntrantMode,
   validateStartInput,
 } from "../../services/bakeoff.js";
 import { LaneService, runGit } from "../../services/lanes.js";
@@ -382,6 +386,158 @@ describe("bake-off input rules", () => {
   });
 });
 
+describe("entrant mode", () => {
+  it("picks CLI when the harness has its command-line tool", () => {
+    const provider = {
+      getMode: () => "sdk" as const,
+      getSupportedModes: () => ["sdk" as const, "cli" as const],
+      getCliLaunchSpec: () => ({ binary: "claude" }),
+    };
+    expect(resolveEntrantMode("claude", provider, () => true)).toBe("cli");
+  });
+
+  it("refuses with the install step when the command-line tool is missing", () => {
+    const provider = {
+      getDisplayName: () => "OpenAI Codex",
+      getSupportedModes: () => ["sdk" as const, "cli" as const],
+      getCliLaunchSpec: () => ({ binary: "codex" }),
+    };
+    let err: unknown = null;
+    try {
+      resolveEntrantMode("codex", provider, () => false);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(BakeoffError);
+    const json = (err as BakeoffError).toBody();
+    expect(json["code"]).toBe("BAKEOFF_HARNESS_CHAT_ONLY");
+    expect(String(json["error"])).toContain("OpenAI Codex");
+    expect(String(json["nextStep"])).toContain("codex");
+  });
+
+  it("refuses an SDK-only harness", () => {
+    expect(() =>
+      resolveEntrantMode("openai-compat", {
+        getSupportedModes: () => ["sdk" as const],
+      }),
+    ).toThrow("can only chat");
+  });
+
+  it("treats a provider without mode methods as CLI", () => {
+    expect(resolveEntrantMode("aider", {}, () => true)).toBe("cli");
+  });
+});
+
+describe("harness CLI lookup", () => {
+  function host(
+    files: string[],
+    over: Partial<CliLookupHost> = {},
+  ): CliLookupHost {
+    const set = new Set(files);
+    return {
+      platform: "linux",
+      env: { PATH: "/usr/bin:/bin" },
+      home: "/home/dev",
+      exists: (p) => set.has(p),
+      ...over,
+    };
+  }
+
+  it("finds a CLI on the agent's PATH first", () => {
+    expect(
+      findCliBinary(
+        "claude",
+        host(["/usr/bin/claude", "/home/dev/.local/bin/claude"]),
+      ),
+    ).toBe("/usr/bin/claude");
+  });
+
+  it("finds Claude Code in ~/.local/bin when the agent's PATH is short (systemd, launchd)", () => {
+    expect(findCliBinary("claude", host(["/home/dev/.local/bin/claude"]))).toBe(
+      "/home/dev/.local/bin/claude",
+    );
+  });
+
+  it("finds a CLI in Bun's global bin, honouring BUN_INSTALL", () => {
+    expect(findCliBinary("codex", host(["/home/dev/.bun/bin/codex"]))).toBe(
+      "/home/dev/.bun/bin/codex",
+    );
+    expect(
+      findCliBinary(
+        "codex",
+        host(["/opt/bun/bin/codex"], {
+          env: { PATH: "/usr/bin", BUN_INSTALL: "/opt/bun" },
+        }),
+      ),
+    ).toBe("/opt/bun/bin/codex");
+  });
+
+  it("finds a CLI in npm's per-user prefix, /usr/local/bin and Homebrew", () => {
+    expect(
+      findCliBinary("gemini", host(["/home/dev/.npm-global/bin/gemini"])),
+    ).toBe("/home/dev/.npm-global/bin/gemini");
+    expect(findCliBinary("aider", host(["/usr/local/bin/aider"]))).toBe(
+      "/usr/local/bin/aider",
+    );
+    expect(
+      findCliBinary(
+        "opencode",
+        host(["/opt/homebrew/bin/opencode"], { platform: "darwin" }),
+      ),
+    ).toBe("/opt/homebrew/bin/opencode");
+  });
+
+  it("finds a CLI the plugins' installer put into the tool cache", () => {
+    expect(
+      findCliBinary(
+        "opencode",
+        host(["/home/dev/.boff/vibecontrols/tools/opencode/opencode"]),
+      ),
+    ).toBe("/home/dev/.boff/vibecontrols/tools/opencode/opencode");
+  });
+
+  it("uses Windows executable names and npm's AppData folder", () => {
+    expect(
+      findCliBinary(
+        "claude",
+        host(["/Users/dev/AppData/Roaming/npm/claude.cmd"], {
+          platform: "win32",
+          env: { Path: "C:/Windows", APPDATA: "/Users/dev/AppData/Roaming" },
+          home: "/Users/dev",
+        }),
+      ),
+    ).toBe("/Users/dev/AppData/Roaming/npm/claude.cmd");
+  });
+
+  it("returns null when the CLI is nowhere", () => {
+    expect(findCliBinary("claude", host([]))).toBeNull();
+    expect(findCliBinary("", host(["/usr/bin/"]))).toBeNull();
+  });
+
+  it("lets a bake-off use a CLI found outside PATH instead of refusing it", () => {
+    const provider = {
+      getMode: () => "sdk" as const,
+      getSupportedModes: () => ["sdk" as const, "cli" as const],
+      getCliLaunchSpec: () => ({ binary: "claude" }),
+    };
+    const h = host(["/home/dev/.local/bin/claude"]);
+    expect(
+      resolveEntrantMode(
+        "claude",
+        provider,
+        (b) => findCliBinary(b, h) !== null,
+      ),
+    ).toBe("cli");
+    expect(() =>
+      resolveEntrantMode(
+        "claude",
+        provider,
+        (b) => findCliBinary(b, host([])) !== null,
+      ),
+    ).toThrow("claude was not found");
+  });
+});
+
 describe("bake-off routes (BOFF-23751)", () => {
   it("refuses over the agent's lane limit before anything starts", async () => {
     const w = await world({ maxLanes: "1" });
@@ -389,6 +545,56 @@ describe("bake-off routes (BOFF-23751)", () => {
     expect(res.status).toBe(409);
     expect(res.json["code"]).toBe("BAKEOFF_LANE_LIMIT");
     expect(String(res.json["nextStep"])).toContain("VIBE_AI_MAX_LANES");
+    expect(w.laneDb.all()).toHaveLength(0);
+    expect(w.sessionDb.list().items).toHaveLength(0);
+    expect(w.db.all()).toHaveLength(0);
+  });
+
+  it("runs every entrant in CLI mode, also when the harness defaults to its chat-only SDK mode", async () => {
+    const w = await world();
+    const setModes: string[] = [];
+    Object.assign(w.claude.provider, {
+      // An API key is set, so the provider itself would pick SDK mode.
+      getMode: () => "sdk" as const,
+      getSupportedModes: () => ["sdk" as const, "cli" as const],
+      getCliLaunchSpec: () => ({ binary: "sh" }),
+      setMode: (m: string) => setModes.push(m),
+    });
+    const res = await http(
+      w,
+      "POST",
+      "/bakeoffs",
+      startBody({
+        entrants: [
+          // An older app sends the provider's default mode.
+          { harness: "claude", model: "m-priced", mode: "sdk" },
+          { harness: "codex", model: "m-priced" },
+        ],
+      }),
+    );
+    expect(res.status).toBe(201);
+    const modes = (res.json["entrants"] as Array<{ mode: string }>).map(
+      (e) => e.mode,
+    );
+    expect(modes).toEqual(["cli", "cli"]);
+    expect(setModes.length).toBeGreaterThan(0);
+    expect(setModes.every((m) => m === "cli")).toBe(true);
+    const sends = w.calls.filter((c) => c.path.endsWith("/send"));
+    expect(sends).toHaveLength(2);
+    for (const s of sends) expect(s.body?.["mode"]).toBe("cli");
+  });
+
+  it("refuses a harness that can only chat before anything starts", async () => {
+    const w = await world();
+    Object.assign(w.codex.provider, {
+      getMode: () => "sdk" as const,
+      getSupportedModes: () => ["sdk" as const],
+    });
+    const res = await http(w, "POST", "/bakeoffs", startBody());
+    expect(res.status).toBe(409);
+    expect(res.json["code"]).toBe("BAKEOFF_HARNESS_CHAT_ONLY");
+    expect(String(res.json["error"])).toContain("cannot change files");
+    expect(String(res.json["nextStep"])).toContain("command-line tool");
     expect(w.laneDb.all()).toHaveLength(0);
     expect(w.sessionDb.list().items).toHaveLength(0);
     expect(w.db.all()).toHaveLength(0);
