@@ -28,7 +28,13 @@ provider reports whether its CLI (or SDK) is installed, whether a session can
 start now, and the next step when it cannot. `GET /api/ai/providers` (and
 `/api/ai/sessions/providers`) return `installed`, `ready`, `version`,
 `statusMessage` and `nextStep` for every provider; answers are cached for
-30 seconds and `?refresh=1` checks again. When the agent's default provider
+30 seconds and `?refresh=1` checks again. The list waits at most 3 seconds
+for slow status checks (`?wait=<ms>` changes that); a provider whose check
+is still running is marked `statusChecking: true` and keeps its last known
+state, or has no `installed`/`ready` yet, and its answer is stored when it
+arrives. A reply that was stopped, or that failed part-way, is saved in the
+session log with the text written so far, marked
+`agentMetadata.incomplete` and `stopReason` (`cancelled` or `error`). When the agent's default provider
 cannot run, the first ready provider (Claude, Codex, Gemini, OpenCode,
 Copilot, OpenAI Compatible, then the rest) is marked `isDefault`;
 `configuredDefault` keeps the agent's own choice.

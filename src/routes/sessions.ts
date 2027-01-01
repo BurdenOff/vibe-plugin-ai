@@ -55,6 +55,7 @@ import {
   ReplyTurnStore,
   type ReplyTurnSnapshot,
 } from "../services/reply-turns.js";
+import { CancelLog, recordIncompleteReply } from "../services/partial-reply.js";
 import {
   runProviderStreamWithResult,
   type ProviderStreamPrompt,
@@ -81,6 +82,23 @@ interface AIProviderSummary {
   statusMessage?: string;
   nextStep?: string;
   statusCheckedAt?: string;
+  statusChecking?: boolean;
+}
+
+/**
+ * Longest wait of the provider list for slow status checks (BOFF-37032).
+ * The web app reads the list through the VibeControls service, which ends a
+ * slow answer; on a loaded agent the first list call used to wait for every
+ * provider's check (about 20 s) and failed there. Checks that take longer go
+ * on in the background and the list marks those providers `statusChecking`.
+ * `?wait=<ms>` asks for a different wait (at most the tracker's timeout).
+ */
+export const PROVIDER_LIST_WAIT_MS = 3_000;
+
+function listWaitMs(wait: string | undefined): number {
+  if (wait === undefined || wait.trim() === "") return PROVIDER_LIST_WAIT_MS;
+  const ms = Number(wait);
+  return Number.isFinite(ms) && ms >= 0 ? ms : PROVIDER_LIST_WAIT_MS;
 }
 
 interface ModeAwareProvider extends PermissionAwareProvider {
@@ -121,6 +139,7 @@ export interface SessionRouteDeps {
    */
   listAIProvidersWithStatus?: (options?: {
     force?: boolean;
+    waitMs?: number;
   }) => Promise<AIProviderSummary[]>;
   hostServices?: RemoteGateHostServices | null;
   /** Reports task.started / completed / failed to the workspace. */
@@ -132,6 +151,11 @@ export interface SessionRouteDeps {
    * their own to control time and ids.
    */
   replyTurns?: ReplyTurnStore;
+  /**
+   * When sessions were asked to stop (BOFF-37032), shared with the cancel
+   * route, so a stopped reply is saved as stopped, not as a failure.
+   */
+  cancelLog?: CancelLog;
 }
 
 /**
@@ -235,13 +259,15 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
     lanes,
   } = deps;
   const replyTurns = deps.replyTurns ?? new ReplyTurnStore();
+  const cancelLog = deps.cancelLog ?? new CancelLog();
 
   const providersWithStatus = async (query: {
     refresh?: string;
+    wait?: string;
   }): Promise<AIProviderSummary[]> => {
     if (!listAIProvidersWithStatus) return listAIProviders();
     const force = query.refresh === "1" || query.refresh === "true";
-    return listAIProvidersWithStatus({ force });
+    return listAIProvidersWithStatus({ force, waitMs: listWaitMs(query.wait) });
   };
 
   const resolveEffectiveExecMode = (
@@ -301,13 +327,19 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
 
       // ── GET /sessions/providers — List available AI providers ──────────
       // Each entry carries installed/ready/nextStep; `?refresh=1` re-checks
-      // instead of using the 30 s cache (BOFF-33913).
+      // instead of using the 30 s cache (BOFF-33913). Slow checks do not hold
+      // the answer longer than PROVIDER_LIST_WAIT_MS (BOFF-37032).
       .get(
         "/sessions/providers",
         async ({ query }) => ({
           providers: await providersWithStatus(query),
         }),
-        { query: t.Object({ refresh: t.Optional(t.String()) }) },
+        {
+          query: t.Object({
+            refresh: t.Optional(t.String()),
+            wait: t.Optional(t.String()),
+          }),
+        },
       )
 
       // ── GET /providers — Alias listing available AI providers ─────────
@@ -316,7 +348,12 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
         async ({ query }) => ({
           providers: await providersWithStatus(query),
         }),
-        { query: t.Object({ refresh: t.Optional(t.String()) }) },
+        {
+          query: t.Object({
+            refresh: t.Optional(t.String()),
+            wait: t.Optional(t.String()),
+          }),
+        },
       )
 
       // ── GET /capabilities — Provider capability + permission metadata ─
@@ -972,13 +1009,43 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
             });
           };
 
+          /**
+           * A background reply that ended before it finished (BOFF-37032).
+           * The text written so far is saved, so it is still there after a
+           * reload. A reply the user stopped is not a failure: the session
+           * stays usable and no error is logged for it.
+           */
+          const recordUnfinished = (
+            err: unknown,
+            text: string,
+            startedAt: number,
+          ) => {
+            const cancelled = cancelLog.since(params.id, startedAt);
+            recordIncompleteReply(logDb, {
+              sessionId: params.id,
+              text,
+              reason: cancelled ? "cancelled" : "error",
+            });
+            if (!cancelled) {
+              recordFailure(err);
+              return;
+            }
+            finishActivity({ error: err });
+            sessionDb.update(params.id, { status: "active" });
+          };
+
           if (background) {
             // Answer at once; the reply is written on its own and saved in
             // the session log when it ends, watched or not (BOFF-36183).
             try {
+              const startedAt = Date.now();
               const { turnId } = replyTurns.start(params.id, async (append) => {
+                let written = "";
                 try {
-                  const response = await runProvider(append);
+                  const response = await runProvider((text) => {
+                    written += text;
+                    append(text);
+                  });
                   recordReply(response);
                   const resp = (
                     response !== null && typeof response === "object"
@@ -991,7 +1058,7 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
                     response: resp,
                   };
                 } catch (err) {
-                  recordFailure(err);
+                  recordUnfinished(err, written, startedAt);
                   throw err;
                 }
               });
@@ -1300,6 +1367,7 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
 
           try {
             replyTurns.forgetSession(params.id);
+            cancelLog.forget(params.id);
             const purged = await purgeSessionCascade(
               params.id,
               session.agentType,
@@ -1449,6 +1517,7 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
 
             try {
               replyTurns.forgetSession(id);
+              cancelLog.forget(id);
               await purgeSessionCascade(id, session.agentType, deps);
               results.push({ id, success: true });
             } catch (err) {

@@ -177,7 +177,19 @@ const AI_ENDPOINTS: EndpointDescriptor[] = [
     method: "GET",
     path: "/api/ai/sessions/providers",
     description:
-      "List available AI providers with capability & permission metadata",
+      "List available AI providers with capability & permission metadata; slow status checks are marked statusChecking",
+    parameters: {
+      refresh: {
+        type: "string",
+        required: false,
+        description: "1 or true to check every provider again",
+      },
+      wait: {
+        type: "string",
+        required: false,
+        description: "Longest wait for slow status checks in ms (default 3000)",
+      },
+    },
   },
   {
     method: "GET",

@@ -229,9 +229,17 @@ export class ProviderStatusTracker {
    */
   async refresh(
     entries: ProviderStatusEntry[],
-    options: { force?: boolean } = {},
+    options: { force?: boolean; waitMs?: number } = {},
   ): Promise<void> {
     const now = this.now();
+    // A caller with a deadline of its own (the web app's provider list goes
+    // through a gateway that ends slow requests, BOFF-37032) waits less than
+    // the timeout. Its checks keep running: an answer that arrives later is
+    // stored, and `isChecking` says the provider is still being checked.
+    const waitMs = Math.min(
+      Math.max(0, options.waitMs ?? this.timeoutMs),
+      this.timeoutMs,
+    );
     await Promise.all(
       entries.map(async (entry) => {
         const cached = this.cache.get(entry.name);
@@ -244,11 +252,29 @@ export class ProviderStatusTracker {
           return;
         }
         const check = this.runningCheck(entry, now);
-        if ((await within(check.done, this.timeoutMs)) === TIMED_OUT) {
+        if ((await within(check.done, waitMs)) !== TIMED_OUT) return;
+        if (waitMs >= this.timeoutMs) {
           this.markStale(entry.name);
+          return;
         }
+        // Mark the state stale once the full timeout has passed, without
+        // holding this caller.
+        void within(check.done, this.timeoutMs - waitMs).then((result) => {
+          if (result === TIMED_OUT && this.running.get(entry.name) === check) {
+            this.markStale(entry.name);
+          }
+        });
       }),
     );
+  }
+
+  /**
+   * True while a status check of the provider is still running, so a client
+   * can say "checking" and ask again instead of treating a missing or old
+   * answer as final (BOFF-37032).
+   */
+  isChecking(name: string): boolean {
+    return this.running.has(name);
   }
 
   /** The check that runs for a provider, started when none is running. */

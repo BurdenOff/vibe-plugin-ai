@@ -7,14 +7,20 @@
 
 import { Elysia, t } from "elysia";
 import type { SessionDatabase } from "../db/sessions.js";
+import type { CancelLog } from "../services/partial-reply.js";
 
 export interface CancelRouteDeps {
   sessionDb: SessionDatabase;
   getAIProvider: (agentType: string) => unknown | undefined;
+  /**
+   * Notes the stop, so the reply that ends because of it is saved as a
+   * stopped reply with its text, not as a failure (BOFF-37032).
+   */
+  cancelLog?: CancelLog;
 }
 
 export function createCancelRoutes(deps: CancelRouteDeps) {
-  const { sessionDb, getAIProvider } = deps;
+  const { sessionDb, getAIProvider, cancelLog } = deps;
 
   return (
     new Elysia()
@@ -40,6 +46,10 @@ export function createCancelRoutes(deps: CancelRouteDeps) {
                 cancelRequest?: (sessionId: string) => Promise<void> | void;
               }
             | undefined;
+
+          // Noted before the provider is stopped: the running turn ends as
+          // soon as it is, and must already see that it was stopped.
+          cancelLog?.note(params.id);
 
           if (provider?.cancelRequest) {
             try {

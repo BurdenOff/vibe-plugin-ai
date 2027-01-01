@@ -41,6 +41,7 @@ import { createStreamRoutes } from "./routes/stream.js";
 import { createFileRoutes } from "./routes/files.js";
 import { createModelRoutes } from "./routes/models.js";
 import { createCancelRoutes } from "./routes/cancel.js";
+import { CancelLog } from "./services/partial-reply.js";
 import { createMcpRoutes } from "./routes/mcp.js";
 import { ActivityReporter } from "./services/activity-events.js";
 import { ProviderPauses } from "./services/provider-limits.js";
@@ -165,6 +166,12 @@ export interface AIProviderSummary {
   /** What the user should do to make the provider ready. */
   nextStep?: string;
   statusCheckedAt?: string;
+  /**
+   * True while a status check is still running (BOFF-37032). `installed`
+   * and `ready` are then the last known answer, or absent when there is
+   * none yet; a client shows "checking" and asks again.
+   */
+  statusChecking?: boolean;
 }
 
 interface RegisteredAIProvider extends ReadinessSource {
@@ -368,6 +375,7 @@ function providerDisplayName(name: string): string {
 
 function readinessFields(
   state: ReturnType<ProviderStatusTracker["get"]>,
+  checking: boolean,
 ): Pick<
   AIProviderSummary,
   | "installed"
@@ -376,9 +384,12 @@ function readinessFields(
   | "statusMessage"
   | "nextStep"
   | "statusCheckedAt"
+  | "statusChecking"
 > {
-  if (!state) return {};
+  const checkingField = checking ? { statusChecking: true } : {};
+  if (!state) return checkingField;
   return {
+    ...checkingField,
     installed: state.installed,
     ready: state.ready,
     ...(state.version ? { version: state.version } : {}),
@@ -465,6 +476,9 @@ export const createPlugin: VibePluginFactory = (
   // Background chat turns, shared by every router of this instance and by
   // the bake-off watcher, so a turn started on one router is seen on all.
   const replyTurns = new ReplyTurnStore();
+  // Stops noted by the cancel route; the send and stream routes save a
+  // stopped reply's text as stopped, not as a failure (BOFF-37032).
+  const cancelLog = new CancelLog();
   // Overlap warnings and commit traces of lanes (BOFF-23752, BOFF-23758).
   let localOverlaps: LocalOverlapService | null = null;
   let laneTracker: LaneTracker | null = null;
@@ -672,7 +686,7 @@ export const createPlugin: VibePluginFactory = (
    * (cached for 30 s; `force` asks again, e.g. after a prereq install).
    */
   const refreshProviderStatus = async (
-    options: { force?: boolean } = {},
+    options: { force?: boolean; waitMs?: number } = {},
   ): Promise<void> => {
     const registry = hostServicesRef?.serviceRegistry;
     if (!registry) return;
@@ -751,7 +765,10 @@ export const createPlugin: VibePluginFactory = (
         supportedPermissionModesByMode,
         ...(capabilities ? { capabilities } : {}),
         prereqApiPrefix: provider?.getPrereqApiPrefix?.(),
-        ...readinessFields(providerStatus.get(entry.pluginName)),
+        ...readinessFields(
+          providerStatus.get(entry.pluginName),
+          providerStatus.isChecking(entry.pluginName),
+        ),
       };
     });
   };
@@ -759,6 +776,8 @@ export const createPlugin: VibePluginFactory = (
   const listAIProvidersWithStatus = async (
     options: {
       force?: boolean;
+      /** Longest wait for slow checks; they go on in the background. */
+      waitMs?: number;
     } = {},
   ): Promise<AIProviderSummary[]> => {
     await refreshProviderStatus(options);
@@ -1167,6 +1186,7 @@ export const createPlugin: VibePluginFactory = (
           activity,
           lanes,
           replyTurns,
+          cancelLog,
         }),
         createLaneRoutes({
           laneDb: lanesDb,
@@ -1202,6 +1222,7 @@ export const createPlugin: VibePluginFactory = (
           getAIProvider,
           hostServices: deps?.hostServices,
           activity,
+          cancelLog,
         }),
         createFileRoutes({
           sessionDb: getSessionDb(),
@@ -1210,6 +1231,7 @@ export const createPlugin: VibePluginFactory = (
         createCancelRoutes({
           sessionDb: getSessionDb(),
           getAIProvider,
+          cancelLog,
         }),
         createPostureRoutes(() => postureReporter),
         createExportRoutes({
