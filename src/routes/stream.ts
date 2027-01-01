@@ -7,6 +7,7 @@
  */
 
 import { Elysia, t } from "elysia";
+import { CancelLog, recordIncompleteReply } from "../services/partial-reply.js";
 import type { SessionDatabase } from "../db/sessions.js";
 import type { LogDatabase } from "../db/logs.js";
 import type { ProviderMode } from "../provider.js";
@@ -137,11 +138,14 @@ export interface StreamRouteDeps {
   hostServices?: RemoteGateHostServices | null;
   /** Reports task.started / completed / failed to the workspace. */
   activity?: ActivityReporter;
+  /** When sessions were asked to stop (BOFF-37032), shared with the cancel route. */
+  cancelLog?: CancelLog;
 }
 
 export function createStreamRoutes(deps: StreamRouteDeps) {
   const { sessionDb, logDb, fileDb, getAIProvider, hostServices, activity } =
     deps;
+  const cancelLog = deps.cancelLog ?? new CancelLog();
 
   return (
     new Elysia()
@@ -302,6 +306,7 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
             set.headers["cache-control"] = "no-cache";
             set.headers["connection"] = "keep-alive";
 
+            const startedAt = Date.now();
             const stream = new ReadableStream({
               async start(controller) {
                 const encoder = new TextEncoder();
@@ -314,12 +319,16 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
                   );
                 };
 
+                // Text already sent, saved if the reply does not finish.
+                let written = "";
                 try {
-                  const forward = (chunk: StreamChunk) =>
+                  const forward = (chunk: StreamChunk) => {
+                    if (chunk.type === "text") written += chunk.content;
                     sendEvent("chunk", {
                       type: chunk.type,
                       content: chunk.content,
                     });
+                  };
                   let fullContent: string;
                   let forwarded = false;
                   const forwardOnce = (chunk: StreamChunk) => {
@@ -370,18 +379,28 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
                   finishActivity({ response: {} });
                 } catch (err) {
                   finishActivity({ error: err });
-                  sessionDb.update(sessionId, { status: "error" });
-
                   const errorMessage =
                     err instanceof Error
                       ? err.message
                       : "Unknown streaming error";
-
-                  logDb.append({
+                  // A reply that ended early keeps the text it had
+                  // (BOFF-37032); one the user stopped is not a failure.
+                  const cancelled = cancelLog.since(sessionId, startedAt);
+                  recordIncompleteReply(logDb, {
                     sessionId,
-                    type: "error",
-                    content: errorMessage,
+                    text: written,
+                    reason: cancelled ? "cancelled" : "error",
                   });
+                  if (cancelled) {
+                    sessionDb.update(sessionId, { status: "active" });
+                  } else {
+                    sessionDb.update(sessionId, { status: "error" });
+                    logDb.append({
+                      sessionId,
+                      type: "error",
+                      content: errorMessage,
+                    });
+                  }
 
                   sendEvent("error", { error: errorMessage });
                 } finally {

@@ -238,6 +238,55 @@ describe("ProviderStatusTracker", () => {
     expect(fresh.get("cursor")).toBeUndefined();
   });
 
+  it("returns after a short wait, says the check is running and marks it stale only after the timeout (BOFF-37032)", async () => {
+    const tracker = new ProviderStatusTracker({ ttlMs: 0, timeoutMs: 60 });
+    let answer: ((r: { installed: boolean; ready: boolean }) => void) | null =
+      null;
+    const entry = {
+      name: "gemini",
+      provider: {
+        getReadiness: () =>
+          new Promise<{ installed: boolean; ready: boolean }>((r) => {
+            answer = r;
+          }),
+      },
+    };
+    // First answer, then a slow check.
+    const first = tracker.refresh([entry], { waitMs: 5 });
+    answer?.({ installed: true, ready: true });
+    await first;
+    expect(tracker.isChecking("gemini")).toBe(false);
+
+    const started = Date.now();
+    await tracker.refresh([entry], { waitMs: 5 });
+    expect(Date.now() - started).toBeLessThan(50);
+    expect(tracker.isChecking("gemini")).toBe(true);
+    // Within the timeout the last answer stands, not yet marked stale.
+    expect(tracker.get("gemini")?.stale).toBeUndefined();
+    await Bun.sleep(90);
+    expect(tracker.get("gemini")).toMatchObject({ ready: true, stale: true });
+    answer?.({ installed: true, ready: false });
+    await Bun.sleep(0);
+    expect(tracker.isChecking("gemini")).toBe(false);
+    expect(tracker.get("gemini")).toMatchObject({ ready: false });
+  });
+
+  it("never waits longer than its timeout, whatever the caller asks", async () => {
+    const tracker = new ProviderStatusTracker({ timeoutMs: 20 });
+    const started = Date.now();
+    await tracker.refresh(
+      [
+        {
+          name: "hung",
+          provider: { getReadiness: () => new Promise<never>(() => {}) },
+        },
+      ],
+      { waitMs: 10_000 },
+    );
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(tracker.isChecking("hung")).toBe(true);
+  });
+
   it("caches answers for the TTL, re-asks after it or when forced", async () => {
     let now = 1_000;
     let calls = 0;
