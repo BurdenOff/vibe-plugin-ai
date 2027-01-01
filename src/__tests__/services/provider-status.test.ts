@@ -240,20 +240,25 @@ describe("ProviderStatusTracker", () => {
 
   it("returns after a short wait, says the check is running and marks it stale only after the timeout (BOFF-37032)", async () => {
     const tracker = new ProviderStatusTracker({ ttlMs: 0, timeoutMs: 60 });
-    let answer: ((r: { installed: boolean; ready: boolean }) => void) | null =
-      null;
+    // Held in an object: TypeScript narrows a plain `let` assigned only inside
+    // a callback to `null` at the call sites.
+    const pending: {
+      answer?: (r: { installed: boolean; ready: boolean }) => void;
+    } = {};
+    const answer = (r: { installed: boolean; ready: boolean }) =>
+      pending.answer?.(r);
     const entry = {
       name: "gemini",
       provider: {
         getReadiness: () =>
           new Promise<{ installed: boolean; ready: boolean }>((r) => {
-            answer = r;
+            pending.answer = r;
           }),
       },
     };
     // First answer, then a slow check.
     const first = tracker.refresh([entry], { waitMs: 5 });
-    answer?.({ installed: true, ready: true });
+    answer({ installed: true, ready: true });
     await first;
     expect(tracker.isChecking("gemini")).toBe(false);
 
@@ -265,7 +270,7 @@ describe("ProviderStatusTracker", () => {
     expect(tracker.get("gemini")?.stale).toBeUndefined();
     await Bun.sleep(90);
     expect(tracker.get("gemini")).toMatchObject({ ready: true, stale: true });
-    answer?.({ installed: true, ready: false });
+    answer({ installed: true, ready: false });
     await Bun.sleep(0);
     expect(tracker.isChecking("gemini")).toBe(false);
     expect(tracker.get("gemini")).toMatchObject({ ready: false });
