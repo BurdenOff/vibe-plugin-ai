@@ -1232,6 +1232,7 @@ export const createPlugin: VibePluginFactory = (
           sessionDb: getSessionDb(),
           getAIProvider,
           cancelLog,
+          replyTurns,
         }),
         createPostureRoutes(() => postureReporter),
         createExportRoutes({
