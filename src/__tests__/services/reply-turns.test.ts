@@ -259,3 +259,82 @@ describe("providerErrorDetails", () => {
     ).toEqual({ code: "X_Y", a: 1 });
   });
 });
+
+describe("ReplyTurnStore stop and running count (BOFF-37066)", () => {
+  type Result = { content: string; response: Record<string, unknown> };
+
+  it("counts running turns over all sessions", async () => {
+    const { turns } = store();
+    const a = deferred<Result>();
+    const b = deferred<Result>();
+    const ta = turns.start("s1", () => a.promise);
+    turns.start("s2", () => b.promise);
+    expect(turns.runningCount()).toBe(2);
+    a.resolve({ content: "a", response: {} });
+    await ta.done;
+    expect(turns.runningCount()).toBe(1);
+  });
+
+  it("waitForEnd is true at once without a turn, true when it ends and false on timeout", async () => {
+    const { turns } = store();
+    expect(await turns.waitForEnd("none", 10)).toBe(true);
+    const gate = deferred<Result>();
+    turns.start("s1", () => gate.promise);
+    expect(await turns.waitForEnd("s1", 5)).toBe(false);
+    const waiting = turns.waitForEnd("s1", 1_000);
+    gate.resolve({ content: "done", response: {} });
+    expect(await waiting).toBe(true);
+  });
+
+  it("release ends a running turn with the reason, keeps its text and ignores the late result", async () => {
+    const { turns } = store();
+    const gate = deferred<Result>();
+    let released: boolean | undefined;
+    const { turnId, done } = turns.start("s1", (append, turn) => {
+      append("partial");
+      return gate.promise.then((r) => {
+        released = turn.released;
+        return r;
+      });
+    });
+    expect(turns.release("s1", "Stopped.")).toBe(true);
+    expect(turns.activeTurnId("s1")).toBeUndefined();
+    expect(turns.read("s1", turnId)).toMatchObject({
+      status: "failed",
+      done: true,
+      text: "partial",
+      error: "Stopped.",
+      errorDetails: { code: "TURN_STOPPED" },
+    });
+    // A new turn may start right away.
+    turns.start("s1", () => new Promise<Result>(() => {}));
+    gate.resolve({
+      content: "late full answer",
+      response: { content: "late" },
+    });
+    await done;
+    expect(released).toBe(true);
+    expect(turns.read("s1", turnId)).toMatchObject({
+      status: "failed",
+      text: "partial",
+      error: "Stopped.",
+    });
+    // The new turn is still the running one.
+    expect(turns.activeTurnId("s1")).toBe("turn-2");
+  });
+
+  it("a released turn that fails late keeps the stop reason", async () => {
+    const { turns } = store();
+    const gate = deferred<Result>();
+    const { turnId, done } = turns.start("s1", () => gate.promise);
+    turns.release("s1", "Stopped.");
+    gate.reject(new Error("aborted"));
+    await done;
+    expect(turns.read("s1", turnId)?.error).toBe("Stopped.");
+  });
+
+  it("release without a running turn is false", () => {
+    const { turns } = store();
+    expect(turns.release("s1", "Stopped.")).toBe(false);
+  });
+});
