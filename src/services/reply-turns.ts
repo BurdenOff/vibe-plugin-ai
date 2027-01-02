@@ -46,6 +46,11 @@ interface ReplyTurnRecord {
   error?: string;
   /** Extra fields for the client, such as a provider error code. */
   errorDetails?: Record<string, unknown>;
+  /**
+   * Ended by {@link ReplyTurnStore.release} while the provider was still
+   * running: the provider's late result no longer changes the turn.
+   */
+  released?: boolean;
 }
 
 /** One read of a turn, starting at character `offset` of the reply. */
@@ -78,6 +83,16 @@ export interface ReplyTurnStoreOptions {
   maxTurns?: number;
   now?: () => number;
   newId?: () => string;
+}
+
+/** What `run` can ask about its own turn while it runs. */
+export interface ReplyTurnHandle {
+  /**
+   * True once Stop ended the turn before the provider did
+   * ({@link ReplyTurnStore.release}). The session may run a new turn by
+   * then, so a late result must not change the session's state.
+   */
+  readonly released: boolean;
 }
 
 export class ReplyTurnBusyError extends Error {
@@ -151,6 +166,7 @@ function tokensOf(
 export class ReplyTurnStore {
   private readonly turns = new Map<string, ReplyTurnRecord>();
   private readonly activeBySession = new Map<string, string>();
+  private readonly doneByTurn = new Map<string, Promise<void>>();
   private readonly retentionMs: number;
   private readonly maxTurns: number;
   private readonly now: () => number;
@@ -169,6 +185,59 @@ export class ReplyTurnStore {
   }
 
   /**
+   * How many replies are being written right now, over all sessions. The
+   * agent's update waits for 0 before it restarts (BOFF-37066).
+   */
+  runningCount(): number {
+    return this.activeBySession.size;
+  }
+
+  /**
+   * Wait until the running turn of a session has ended, at most `timeoutMs`.
+   * True when no turn runs (any more), false when it still runs.
+   */
+  async waitForEnd(sessionId: string, timeoutMs: number): Promise<boolean> {
+    const turnId = this.activeBySession.get(sessionId);
+    if (!turnId) return true;
+    const done = this.doneByTurn.get(turnId);
+    if (done) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        done,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(0, timeoutMs));
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+    return this.activeBySession.get(sessionId) !== turnId;
+  }
+
+  /**
+   * End the running turn of a session now, as failed with `message`, even
+   * though its provider has not stopped. Used by Stop when the provider did
+   * not end the run within the grace time: the session then takes a new
+   * message at once instead of answering 409 until the agent restarts
+   * (BOFF-37066). The text written so far stays readable. False when no
+   * turn ran.
+   */
+  release(sessionId: string, message: string): boolean {
+    const turnId = this.activeBySession.get(sessionId);
+    if (!turnId) return false;
+    this.activeBySession.delete(sessionId);
+    const record = this.turns.get(turnId);
+    if (!record || record.status !== "running") return true;
+    const at = this.now();
+    record.released = true;
+    record.status = "failed";
+    record.error = message;
+    record.errorDetails = { code: "TURN_STOPPED" };
+    record.finishedAt = at;
+    record.updatedAt = at;
+    return true;
+  }
+
+  /**
    * Start a turn and run it without waiting. `run` gets an `append` callback
    * for text chunks and resolves with the final result (or rejects). The
    * returned promise settles when the turn has ended; callers normally do not
@@ -176,7 +245,10 @@ export class ReplyTurnStore {
    */
   start(
     sessionId: string,
-    run: (append: (text: string) => void) => Promise<ReplyTurnResult>,
+    run: (
+      append: (text: string) => void,
+      turn: ReplyTurnHandle,
+    ) => Promise<ReplyTurnResult>,
   ): { turnId: string; done: Promise<void> } {
     const active = this.activeBySession.get(sessionId);
     if (active) throw new ReplyTurnBusyError(active);
@@ -200,9 +272,18 @@ export class ReplyTurnStore {
       record.updatedAt = this.now();
     };
 
+    const handle: ReplyTurnHandle = {
+      get released() {
+        return record.released === true;
+      },
+    };
+
     const done = (async () => {
       try {
-        const result = await run(append);
+        const result = await run(append, handle);
+        // Stop already ended this turn; the late result is not shown here
+        // (the caller's `run` has saved it in the session log).
+        if (record.released) return;
         // A provider that reported no chunks (or fewer than its answer) still
         // ends with the full text.
         if (result.content && result.content.length >= record.text.length) {
@@ -211,20 +292,25 @@ export class ReplyTurnStore {
         record.response = result.response;
         record.status = "completed";
       } catch (err) {
+        if (record.released) return;
         record.status = "failed";
         record.error =
           err instanceof Error ? err.message : "The reply could not be written";
         const details = providerErrorDetails(err);
         if (details) record.errorDetails = details;
       } finally {
-        const end = this.now();
-        record.finishedAt = end;
-        record.updatedAt = end;
+        if (!record.released) {
+          const end = this.now();
+          record.finishedAt = end;
+          record.updatedAt = end;
+        }
         if (this.activeBySession.get(sessionId) === turnId) {
           this.activeBySession.delete(sessionId);
         }
       }
     })();
+    this.doneByTurn.set(turnId, done);
+    void done.finally(() => this.doneByTurn.delete(turnId));
     return { turnId, done };
   }
 
@@ -267,7 +353,11 @@ export class ReplyTurnStore {
    */
   forgetSession(sessionId: string): void {
     for (const [id, record] of this.turns) {
-      if (record.sessionId === sessionId) this.turns.delete(id);
+      if (record.sessionId === sessionId) {
+        // A forgotten running turn keeps its provider result out of reach.
+        record.released = true;
+        this.turns.delete(id);
+      }
     }
     this.activeBySession.delete(sessionId);
   }

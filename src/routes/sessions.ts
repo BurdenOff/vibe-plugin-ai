@@ -976,8 +976,16 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
             }
           };
 
+          // A turn that Stop already ended (BOFF-37066) may finish late,
+          // while a new turn runs: its result is still logged, but it must
+          // not change the session's status any more.
+          let keepStatus = () => false;
+          const setStatus = (status: "active" | "error") => {
+            if (!keepStatus()) sessionDb.update(params.id, { status });
+          };
+
           const recordReply = (response: unknown) => {
-            sessionDb.update(params.id, { status: "active" });
+            setStatus("active");
 
             // Log output
             const resp = (
@@ -1000,7 +1008,7 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
 
           const recordFailure = (err: unknown) => {
             finishActivity({ error: err });
-            sessionDb.update(params.id, { status: "error" });
+            setStatus("error");
 
             logDb.append({
               sessionId: params.id,
@@ -1031,7 +1039,7 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
               return;
             }
             finishActivity({ error: err });
-            sessionDb.update(params.id, { status: "active" });
+            setStatus("active");
           };
 
           if (background) {
@@ -1039,29 +1047,33 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
             // the session log when it ends, watched or not (BOFF-36183).
             try {
               const startedAt = Date.now();
-              const { turnId } = replyTurns.start(params.id, async (append) => {
-                let written = "";
-                try {
-                  const response = await runProvider((text) => {
-                    written += text;
-                    append(text);
-                  });
-                  recordReply(response);
-                  const resp = (
-                    response !== null && typeof response === "object"
-                      ? response
-                      : {}
-                  ) as Record<string, unknown>;
-                  return {
-                    content:
-                      typeof resp.content === "string" ? resp.content : "",
-                    response: resp,
-                  };
-                } catch (err) {
-                  recordUnfinished(err, written, startedAt);
-                  throw err;
-                }
-              });
+              const { turnId } = replyTurns.start(
+                params.id,
+                async (append, turn) => {
+                  keepStatus = () => turn.released;
+                  let written = "";
+                  try {
+                    const response = await runProvider((text) => {
+                      written += text;
+                      append(text);
+                    });
+                    recordReply(response);
+                    const resp = (
+                      response !== null && typeof response === "object"
+                        ? response
+                        : {}
+                    ) as Record<string, unknown>;
+                    return {
+                      content:
+                        typeof resp.content === "string" ? resp.content : "",
+                      response: resp,
+                    };
+                  } catch (err) {
+                    recordUnfinished(err, written, startedAt);
+                    throw err;
+                  }
+                },
+              );
               set.status = 202;
               return {
                 background: true,
